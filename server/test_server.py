@@ -1,0 +1,106 @@
+#!/usr/bin/env python3
+"""Unit and HTTP integration tests for the OpenGolf Course API server."""
+import json
+import os
+import tempfile
+import threading
+import unittest
+from http.server import ThreadingHTTPServer
+from unittest import mock
+
+import requests
+
+from server.app import CourseService, RateLimiter, dispatch, make_handler
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+BURNS_RAW = os.path.join(ROOT, "burns_raw.json")
+
+
+class CourseServerTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.service = CourseService(cache_dir=self.tmp.name)
+        self.limiter = RateLimiter(100)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_health(self):
+        status, payload, _ = dispatch(self.service, self.limiter, "/health", {}, "127.0.0.1")
+        self.assertEqual(status, 200)
+        self.assertTrue(payload["ok"])
+
+    def test_invalid_osm_id_rejected(self):
+        # Prevents Overpass QL injection attempts.
+        for bad in ("node/123", "way/123;out;", "../etc/passwd", ""):
+            status, payload, _ = dispatch(self.service, self.limiter, "/v1/course", {"id": [bad]}, "127.0.0.1")
+            self.assertEqual(status, 400, f"expected 400 for {bad!r}")
+            self.assertIn("error", payload)
+
+    def test_invalid_lat_lon_rejected(self):
+        status, _, _ = dispatch(self.service, self.limiter, "/v1/nearby", {"lat": ["999"], "lon": ["0"]}, "127.0.0.1")
+        self.assertEqual(status, 400)
+
+    def test_rate_limiting(self):
+        tight = RateLimiter(2)
+        self.assertEqual(dispatch(self.service, tight, "/v1/search", {"q": ["a"]}, "1.2.3.4")[0], 400)
+        self.assertEqual(dispatch(self.service, tight, "/v1/search", {"q": ["a"]}, "1.2.3.4")[0], 400)
+        self.assertEqual(dispatch(self.service, tight, "/v1/search", {"q": ["a"]}, "1.2.3.4")[0], 429)
+
+    def test_build_bundle_and_http_endpoints_from_real_osm_fixture(self):
+        if not os.path.exists(BURNS_RAW):
+            self.skipTest("burns_raw.json fixture not present")
+        with open(BURNS_RAW, "r", encoding="utf-8") as fh:
+            raw_feats = json.load(fh)
+        fake_course = {
+            "type": "relation",
+            "id": 4180856,
+            "tags": {"name": "Belconnen Golf Course"},
+            "bounds": {"minlat": -35.230, "minlon": 148.997, "maxlat": -35.217, "maxlon": 149.007},
+        }
+
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(self.service, self.limiter))
+        port = httpd.server_address[1]
+        t = threading.Thread(target=httpd.serve_forever, daemon=True)
+        t.start()
+        try:
+            with mock.patch.object(self.service, "_fetch_osm_course", return_value=(fake_course, raw_feats)) as fetch:
+                r = requests.get(f"http://127.0.0.1:{port}/v1/course", params={"id": "relation/4180856"}, timeout=30)
+                self.assertEqual(r.status_code, 200)
+                self.assertLess(len(r.content), 6000)  # compact watch-safe payload
+                course = r.json()
+                self.assertEqual(course["id"], "relation/4180856")
+                self.assertEqual(course["name"], "Belconnen Golf Course")
+                self.assertTrue(course["hasMaps"])
+                self.assertEqual(len(course["holes"]), 18)
+                for h in course["holes"]:
+                    self.assertIn("tee", h)
+                    self.assertIn("m", h)
+                    self.assertNotIn("map", h)  # maps served separately via /v1/hole
+
+                # Second request + per-hole map request must hit disk cache, not upstream.
+                r_hole = requests.get(
+                    f"http://127.0.0.1:{port}/v1/hole",
+                    params={"id": "relation/4180856", "n": "1"},
+                    timeout=5,
+                )
+                self.assertEqual(r_hole.status_code, 200)
+                self.assertLess(len(r_hole.content), 5000)
+                hole_map = r_hole.json()
+                self.assertIn("views", hole_map)
+                self.assertGreaterEqual(len(hole_map["views"]), 1)
+                self.assertEqual(fetch.call_count, 1)
+
+                r_missing = requests.get(
+                    f"http://127.0.0.1:{port}/v1/hole",
+                    params={"id": "relation/4180856", "n": "99"},
+                    timeout=5,
+                )
+                self.assertEqual(r_missing.status_code, 404)
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+
+if __name__ == "__main__":
+    unittest.main()

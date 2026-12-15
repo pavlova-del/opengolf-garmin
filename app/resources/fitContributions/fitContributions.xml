@@ -1,0 +1,30 @@
+<fitContributions>
+    <fitField id="0" displayInChart="false" displayInActivityLaps="true" sortOrder="0" precision="0"
+        dataLabel="@Strings.FitHoleLabel" unitLabel="@Strings.FitHoleUnit"/>
+    <fitField id="1" displayInChart="false" displayInActivityLaps="true" sortOrder="1" precision="0"
+        dataLabel="@Strings.FitScoreLabel" unitLabel="@Strings.FitStrokesUnit"/>
+    <fitField id="2" displayInChart="false" displayInActivityLaps="true" sortOrder="2" precision="0"
+        dataLabel="@Strings.FitPuttsLabel" unitLabel="@Strings.FitPuttsUnit"/>
+    <fitField id="3" displayInChart="false" displayInActivityLaps="true" sortOrder="3" precision="0"
+        dataLabel="@Strings.FitFairwayLabel" unitLabel="@Strings.FitCountUnit"/>
+    <fitField id="4" displayInChart="false" displayInActivityLaps="true" sortOrder="4" precision="0"
+        dataLabel="@Strings.FitPenaltiesLabel" unitLabel="@Strings.FitStrokesUnit"/>
+    <fitField id="5" displayInChart="false" displayInActivityLaps="true" sortOrder="5" precision="0"
+        dataLabel="@Strings.FitStrokesCountedLabel" unitLabel="@Strings.FitStrokesUnit"/>
+
+    <fitField id="10" displayInChart="false" displayInActivitySummary="true" sortOrder="10" precision="0"
+        dataLabel="@Strings.FitTotalScoreLabel" unitLabel="@Strings.FitStrokesUnit"/>
+    <fitField id="11" displayInChart="false" displayInActivitySummary="true" sortOrder="11" precision="0"
+        dataLabel="@Strings.FitTotalPuttsLabel" unitLabel="@Strings.FitPuttsUnit"/>
+    <fitField id="12" displayInChart="false" displayInActivitySummary="true" sortOrder="12" precision="0"
+        dataLabel="@Strings.FitFairwaysHitLabel" unitLabel="@Strings.FitCountUnit"/>
+    <fitField id="13" displayInChart="false" displayInActivitySummary="true" sortOrder="13" precision="0"
+        dataLabel="@Strings.FitGirLabel" unitLabel="@Strings.FitCountUnit"/>
+
+    <fitField id="20" displayInChart="false" sortOrder="20" precision="0"
+        dataLabel="@Strings.FitStrokeHoleLabel" unitLabel="@Strings.FitHoleUnit"/>
+    <fitField id="21" displayInChart="false" sortOrder="21" precision="0"
+        dataLabel="@Strings.FitStrokeNumberLabel" unitLabel="@Strings.FitCountUnit"/>
+    <fitField id="22" displayInChart="false" sortOrder="22" precision="0"
+        dataLabel="@Strings.FitStrokeUndoneLabel" unitLabel="@Strings.FitCountUnit"/>
+</fitContributions>

@@ -1,0 +1,39 @@
+<resources>
+    <strings>
+        <string id="AppName">OpenGolf</string>
+
+        <!-- Settings strings -->
+        <string id="UnitsTitle">Distance Units</string>
+        <string id="UnitsAuto">Watch Default</string>
+        <string id="UnitsMetres">Metres</string>
+        <string id="UnitsYards">Yards</string>
+        <string id="AutoAdvanceTitle">Auto-Advance Hole</string>
+        <string id="AutoAdvancePrompt">Automatically move to the next hole when walking onto its tee</string>
+        <string id="CourseQueryTitle">Course Search</string>
+        <string id="CourseQueryPrompt">Enter any golf course name (e.g. Pebble Beach), save, then choose "Search Settings" on the watch</string>
+        <string id="ApiUrlTitle">Course Map Server URL (Optional)</string>
+        <string id="ApiUrlPrompt">URL of an OpenGolf Course API server for full hole maps. Leave blank to use OpenStreetMap directly.</string>
+
+        <!-- FIT contribution strings -->
+        <string id="FitHoleLabel">Hole</string>
+        <string id="FitScoreLabel">Score</string>
+        <string id="FitPuttsLabel">Putts</string>
+        <string id="FitFairwayLabel">Fairway</string>
+        <string id="FitPenaltiesLabel">Penalties</string>
+        <string id="FitStrokesCountedLabel">Strokes Counted</string>
+        <string id="FitTotalScoreLabel">Total Score</string>
+        <string id="FitTotalPuttsLabel">Total Putts</string>
+        <string id="FitFairwaysHitLabel">Fairways Hit</string>
+        <string id="FitGirLabel">Greens in Reg</string>
+        <string id="FitStrokeHoleLabel">Stroke Hole</string>
+        <string id="FitStrokeNumberLabel">Stroke #</string>
+        <string id="FitStrokeUndoneLabel">Stroke Undone</string>
+        <string id="FitStrokesUnit">strokes</string>
+        <string id="FitPuttsUnit">putts</string>
+        <string id="FitCountUnit">count</string>
+        <string id="FitHoleUnit">hole</string>
+    </strings>
+    <drawables>
+        <bitmap id="LauncherIcon" filename="launcher_icon.png"/>
+    </drawables>
+</resources>

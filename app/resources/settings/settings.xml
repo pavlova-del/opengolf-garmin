@@ -1,0 +1,21 @@
+<settings>
+    <setting propertyKey="@Properties.units" title="@Strings.UnitsTitle">
+        <settingConfig type="list">
+            <listEntry value="0">@Strings.UnitsAuto</listEntry>
+            <listEntry value="1">@Strings.UnitsMetres</listEntry>
+            <listEntry value="2">@Strings.UnitsYards</listEntry>
+        </settingConfig>
+    </setting>
+
+    <setting propertyKey="@Properties.autoAdvance" title="@Strings.AutoAdvanceTitle" prompt="@Strings.AutoAdvancePrompt">
+        <settingConfig type="boolean"/>
+    </setting>
+
+    <setting propertyKey="@Properties.courseQuery" title="@Strings.CourseQueryTitle" prompt="@Strings.CourseQueryPrompt">
+        <settingConfig type="alphaNumeric" maxLength="80"/>
+    </setting>
+
+    <setting propertyKey="@Properties.apiBaseUrl" title="@Strings.ApiUrlTitle" prompt="@Strings.ApiUrlPrompt">
+        <settingConfig type="alphaNumeric" maxLength="160"/>
+    </setting>
+</settings>

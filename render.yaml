@@ -1,0 +1,16 @@
+services:
+  - type: web
+    name: opengolf-api
+    runtime: docker
+    dockerfilePath: ./server/Dockerfile
+    dockerContext: .
+    plan: free
+    healthCheckPath: /health
+    autoDeploy: true
+    envVars:
+      - key: OPENGOLF_CACHE_DIR
+        value: /tmp/opengolf-cache
+      - key: OPENGOLF_COURSE_TTL_S
+        value: "604800"
+      - key: OPENGOLF_RATE_LIMIT
+        value: "120"

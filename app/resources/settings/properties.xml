@@ -1,0 +1,6 @@
+<properties>
+    <property id="units" type="number">0</property>
+    <property id="autoAdvance" type="boolean">true</property>
+    <property id="courseQuery" type="string"></property>
+    <property id="apiBaseUrl" type="string"></property>
+</properties>

@@ -1,0 +1,489 @@
+#!/usr/bin/env python3
+"""
+OpenGolf Course API Server
+
+Serves compact, watch-ready golf course metadata and per-hole vector maps for
+any golf course in the world mapped on OpenStreetMap.
+
+Endpoints:
+  GET /health
+  GET /v1/nearby?lat=<deg>&lon=<deg>&radius=<m>
+  GET /v1/search?q=<name>
+  GET /v1/course?id=<way|relation>/<osm_id>
+  GET /v1/hole?id=<way|relation>/<osm_id>&n=<hole_number>
+
+Run locally:
+  python3 server/app.py --port 8080
+
+Production (WSGI):
+  gunicorn -w 4 -b 0.0.0.0:8080 server.app:wsgi_app
+"""
+import argparse
+import hashlib
+import json
+import math
+import os
+import re
+import sys
+import tempfile
+import threading
+import time
+from collections import defaultdict, deque
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlparse
+
+import requests
+
+ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if ROOT_DIR not in sys.path:
+    sys.path.insert(0, ROOT_DIR)
+
+import extract_course  # noqa: E402
+
+SERVICE_VERSION = "3.0.0"
+OSM_ID_RE = re.compile(r"^(way|relation)/(\d{1,12})$")
+NOMINATIM_URL = "https://nominatim.openstreetmap.org/search"
+OVERPASS_MIRRORS = [
+    "https://maps.mail.ru/osm/tools/overpass/api/interpreter",
+    "https://overpass-api.de/api/interpreter",
+    "https://overpass.kumi.systems/api/interpreter",
+]
+USER_AGENT = f"OpenGolf-API/{SERVICE_VERSION} (+https://openstreetmap.org/copyright)"
+
+CACHE_DIR = os.environ.get("OPENGOLF_CACHE_DIR", os.path.join(os.path.dirname(os.path.abspath(__file__)), "cache"))
+COURSE_TTL_S = int(os.environ.get("OPENGOLF_COURSE_TTL_S", str(7 * 86400)))
+QUERY_TTL_S = int(os.environ.get("OPENGOLF_QUERY_TTL_S", "600"))
+RATE_LIMIT_PER_MIN = int(os.environ.get("OPENGOLF_RATE_LIMIT", "120"))
+
+
+def overpass_fast(query: str, timeout_s: int = 18) -> list:
+    """Query Overpass mirrors with a bounded per-mirror timeout for fast failover."""
+    last_err = None
+    for url in OVERPASS_MIRRORS:
+        try:
+            r = requests.post(
+                url,
+                data={"data": query},
+                headers={"User-Agent": USER_AGENT, "Accept": "application/json"},
+                timeout=timeout_s,
+            )
+            r.raise_for_status()
+            data = r.json()
+            if isinstance(data, dict) and "elements" in data:
+                return data["elements"]
+            last_err = ValueError("Unexpected Overpass JSON shape")
+        except (requests.RequestException, ValueError) as ex:
+            last_err = ex
+    raise RuntimeError(f"All Overpass mirrors failed: {last_err}")
+
+
+class RateLimiter:
+    def __init__(self, max_per_minute: int):
+        self.max_per_minute = max_per_minute
+        self._hits = defaultdict(deque)
+        self._lock = threading.Lock()
+
+    def allow(self, key: str) -> bool:
+        if self.max_per_minute <= 0:
+            return True
+        now = time.monotonic()
+        cutoff = now - 60.0
+        with self._lock:
+            q = self._hits[key]
+            while q and q[0] < cutoff:
+                q.popleft()
+            if len(q) >= self.max_per_minute:
+                return False
+            q.append(now)
+            return True
+
+
+class TTLCache:
+    def __init__(self, max_items: int = 512):
+        self._max = max_items
+        self._data = {}
+        self._lock = threading.Lock()
+
+    def get(self, key: str):
+        now = time.monotonic()
+        with self._lock:
+            item = self._data.get(key)
+            if item and item[0] > now:
+                return item[1]
+            self._data.pop(key, None)
+            return None
+
+    def set(self, key: str, value, ttl_s: int):
+        with self._lock:
+            if len(self._data) >= self._max:
+                oldest = min(self._data, key=lambda k: self._data[k][0])
+                self._data.pop(oldest, None)
+            self._data[key] = (time.monotonic() + ttl_s, value)
+
+
+class CourseService:
+    def __init__(self, cache_dir: str = CACHE_DIR, course_ttl_s: int = COURSE_TTL_S):
+        self.cache_dir = cache_dir
+        self.course_ttl_s = course_ttl_s
+        self.query_cache = TTLCache()
+        self._build_locks = defaultdict(threading.Lock)
+        self._locks_guard = threading.Lock()
+        os.makedirs(self.cache_dir, exist_ok=True)
+
+    def _course_cache_path(self, osm_id: str) -> str:
+        safe = hashlib.sha256(osm_id.encode("utf-8")).hexdigest()[:24]
+        return os.path.join(self.cache_dir, f"{safe}.json")
+
+    def _read_disk_cache(self, osm_id: str):
+        path = self._course_cache_path(osm_id)
+        try:
+            st = os.stat(path)
+            if time.time() - st.st_mtime > self.course_ttl_s:
+                return None
+            with open(path, "r", encoding="utf-8") as fh:
+                return json.load(fh)
+        except OSError:
+            return None
+
+    def _write_disk_cache(self, osm_id: str, bundle: dict):
+        path = self._course_cache_path(osm_id)
+        os.makedirs(self.cache_dir, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=self.cache_dir, prefix=".tmp_", suffix=".json")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(bundle, fh, separators=(",", ":"))
+            os.replace(tmp, path)
+        except Exception:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+
+    def find_nearby(self, lat: float, lon: float, radius_m: int = 30000) -> dict:
+        radius_m = max(1000, min(50000, int(radius_m)))
+        key = f"nearby:{lat:.2f}:{lon:.2f}:{radius_m // 1000}"
+        cached = self.query_cache.get(key)
+        if cached is not None:
+            return cached
+
+        q = (
+            f"[out:json][timeout:15];"
+            f'(way["leisure"="golf_course"](around:{radius_m},{lat:.5f},{lon:.5f});'
+            f'relation["leisure"="golf_course"](around:{radius_m},{lat:.5f},{lon:.5f}););'
+            f"out tags bb 25;"
+        )
+        elements = overpass_fast(q, timeout_s=15)
+        courses = []
+        seen = set()
+        for el in elements:
+            osm_id = f"{el.get('type')}/{el.get('id')}"
+            if osm_id in seen or not OSM_ID_RE.match(osm_id):
+                continue
+            name = (el.get("tags", {}).get("name") or "").strip()
+            bounds = el.get("bounds")
+            if not name or not bounds:
+                continue
+            seen.add(osm_id)
+            clat = (bounds["minlat"] + bounds["maxlat"]) / 2.0
+            clon = (bounds["minlon"] + bounds["maxlon"]) / 2.0
+            dist_m = round(haversine_m(lat, lon, clat, clon))
+            courses.append({
+                "id": osm_id,
+                "name": name,
+                "dist": dist_m,
+                "bbox": [bounds["minlat"], bounds["minlon"], bounds["maxlat"], bounds["maxlon"]],
+            })
+        courses.sort(key=lambda c: c["dist"])
+        result = {"courses": courses[:20], "src": "OpenStreetMap contributors (ODbL)"}
+        self.query_cache.set(key, result, QUERY_TTL_S)
+        return result
+
+    def search_courses(self, query: str) -> dict:
+        q = query.strip()[:100]
+        key = f"search:{q.lower()}"
+        cached = self.query_cache.get(key)
+        if cached is not None:
+            return cached
+
+        r = requests.get(
+            NOMINATIM_URL,
+            params={"q": f"{q} golf", "format": "geojson", "limit": "12"},
+            headers={"User-Agent": USER_AGENT, "Accept": "application/json"},
+            timeout=15,
+        )
+        r.raise_for_status()
+        feats = r.json().get("features", [])
+        golf_items, other_items, seen = [], [], set()
+        for f in feats:
+            props = f.get("properties") or {}
+            bbox = f.get("bbox") or []
+            osm_type = props.get("osm_type")
+            osm_id_num = props.get("osm_id")
+            if osm_type not in ("way", "relation") or not osm_id_num or len(bbox) < 4:
+                continue
+            osm_id = f"{osm_type}/{osm_id_num}"
+            if osm_id in seen:
+                continue
+            seen.add(osm_id)
+            name = (props.get("name") or "").strip()
+            display = (props.get("display_name") or "").strip()
+            title = name or display.split(",")[0]
+            area = ", ".join(p.strip() for p in display.split(",")[1:3]) if "," in display else ""
+            item = {
+                "id": osm_id,
+                "name": title,
+                "area": area[:32],
+                "bbox": [bbox[1], bbox[0], bbox[3], bbox[2]],
+            }
+            if props.get("type") == "golf_course" or props.get("category") == "leisure":
+                golf_items.append(item)
+            else:
+                other_items.append(item)
+        result = {"courses": (golf_items or other_items)[:15], "src": "OpenStreetMap contributors (ODbL)"}
+        self.query_cache.set(key, result, QUERY_TTL_S * 6)
+        return result
+
+    def get_course_bundle(self, osm_id: str) -> dict:
+        m = OSM_ID_RE.match(osm_id)
+        if not m:
+            raise ValueError("Invalid OSM course ID (expected way/<id> or relation/<id>)")
+
+        cached = self._read_disk_cache(osm_id)
+        if cached is not None:
+            return cached
+
+        with self._locks_guard:
+            lock = self._build_locks[osm_id]
+
+        with lock:
+            cached = self._read_disk_cache(osm_id)
+            if cached is not None:
+                return cached
+            course, feats = self._fetch_osm_course(m.group(1), m.group(2))
+            bundle = self.build_bundle(osm_id, course, feats)
+            self._write_disk_cache(osm_id, bundle)
+            return bundle
+
+    def _fetch_osm_course(self, osm_type: str, osm_num: str):
+        course = None
+        try:
+            els = overpass_fast(f"[out:json][timeout:12];{osm_type}({osm_num});out tags bb;", timeout_s=15)
+            if els and "bounds" in els[0]:
+                course = els[0]
+        except RuntimeError:
+            pass
+        if course is None:
+            # Fast fallback via Nominatim lookup (returns bbox in <1s without Overpass load).
+            prefix = "R" if osm_type == "relation" else "W"
+            r = requests.get(
+                "https://nominatim.openstreetmap.org/lookup",
+                params={"osm_ids": f"{prefix}{osm_num}", "format": "geojson"},
+                headers={"User-Agent": USER_AGENT, "Accept": "application/json"},
+                timeout=15,
+            )
+            r.raise_for_status()
+            feats_geo = r.json().get("features") or []
+            if not feats_geo or len(feats_geo[0].get("bbox") or []) < 4:
+                raise LookupError("Golf course not found on OpenStreetMap")
+            f0 = feats_geo[0]
+            w0, s0, e0, n0 = f0["bbox"][:4]
+            course = {
+                "type": osm_type,
+                "id": int(osm_num),
+                "tags": {"name": (f0.get("properties") or {}).get("name") or "Golf Course"},
+                "bounds": {"minlat": s0, "minlon": w0, "maxlat": n0, "maxlon": e0},
+            }
+        s, w, n, e = extract_course.padded(course["bounds"])
+        try:
+            feats = overpass_fast(
+                f"[out:json][timeout:25];"
+                f'(way["golf"]({s},{w},{n},{e});'
+                f'relation["golf"]({s},{w},{n},{e});'
+                f'way["natural"="water"]({s},{w},{n},{e}););'
+                f"out geom;",
+                timeout_s=28,
+            )
+        except RuntimeError:
+            all_els = extract_course.osm_api((s, w, n, e))
+            feats = [
+                x for x in all_els
+                if extract_course.is_feature(x)
+                and x["bounds"]["maxlat"] >= s and x["bounds"]["minlat"] <= n
+                and x["bounds"]["maxlon"] >= w and x["bounds"]["minlon"] <= e
+            ]
+        return course, feats
+
+    @staticmethod
+    def build_bundle(osm_id: str, course: dict, feats: list) -> dict:
+        holes, _report, _counts, _unnumbered, _flipped, _shared = extract_course.build(course, feats)
+        if not holes:
+            raise LookupError("No mapped golf holes found for this course on OpenStreetMap")
+
+        # Deduplicate duplicate hole numbers (prefer holes with matched greens + maps).
+        by_num = {}
+        for h in holes:
+            n = h["n"]
+            existing = by_num.get(n)
+            if existing is None or ("map" in h and "map" not in existing):
+                by_num[n] = h
+        ordered = [by_num[k] for k in sorted(by_num)]
+
+        maps = {}
+        compact_holes = []
+        for h in ordered:
+            h_copy = dict(h)
+            m = h_copy.pop("map", None)
+            h_copy.pop("fairway_inferred", None)
+            if h_copy.get("par") is None:
+                length = h_copy.get("len", 350)
+                h_copy["par"] = 3 if length < 225 else (5 if length > 430 else 4)
+            if h_copy.get("hcp") is None:
+                h_copy.pop("hcp", None)
+            if m is not None:
+                maps[str(h_copy["n"])] = m
+            compact_holes.append(h_copy)
+
+        name = (course.get("tags", {}).get("name") or "Golf Course").strip()
+        return {
+            "course": {
+                "id": osm_id,
+                "name": name,
+                "src": "OpenStreetMap contributors (ODbL)",
+                "hasMaps": len(maps) > 0,
+                "holes": compact_holes,
+            },
+            "maps": maps,
+        }
+
+
+def haversine_m(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    r = 6371008.8
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    dp = math.radians(lat2 - lat1)
+    dl = math.radians(lon2 - lon1)
+    a = math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
+    return 2 * r * math.asin(min(1.0, math.sqrt(a)))
+
+
+def dispatch(service: CourseService, limiter: RateLimiter, path: str, query: dict, client_ip: str):
+    """Route one HTTP request; returns (status_code, payload_dict, cache_seconds)."""
+    if path == "/" or path == "/health":
+        return 200, {
+            "ok": True,
+            "service": "opengolf-api",
+            "version": SERVICE_VERSION,
+            "endpoints": ["/health", "/v1/nearby", "/v1/search", "/v1/course", "/v1/hole"],
+            "attribution": "Data (c) OpenStreetMap contributors (ODbL)",
+        }, 0
+
+    if not limiter.allow(client_ip):
+        return 429, {"error": "Rate limit exceeded"}, 0
+
+    def param(name: str, default: str = "") -> str:
+        vals = query.get(name)
+        return vals[0] if vals else default
+
+    try:
+        if path == "/v1/nearby":
+            lat = float(param("lat"))
+            lon = float(param("lon"))
+            if not (-90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0):
+                return 400, {"error": "Invalid lat/lon range"}, 0
+            radius = int(param("radius", "30000"))
+            return 200, service.find_nearby(lat, lon, radius), 300
+
+        if path == "/v1/search":
+            q = param("q").strip()
+            if len(q) < 2:
+                return 400, {"error": "Query 'q' must be at least 2 characters"}, 0
+            return 200, service.search_courses(q), 600
+
+        if path == "/v1/course":
+            osm_id = param("id").strip()
+            bundle = service.get_course_bundle(osm_id)
+            return 200, bundle["course"], 3600
+
+        if path == "/v1/hole":
+            osm_id = param("id").strip()
+            n_str = param("n").strip()
+            if not n_str.isdigit():
+                return 400, {"error": "Invalid hole number 'n'"}, 0
+            bundle = service.get_course_bundle(osm_id)
+            hole_map = bundle["maps"].get(n_str)
+            if hole_map is None:
+                return 404, {"error": f"No map available for hole {n_str}"}, 0
+            return 200, hole_map, 86400
+
+        return 404, {"error": "Not found"}, 0
+    except ValueError as ex:
+        return 400, {"error": str(ex)}, 0
+    except LookupError as ex:
+        return 404, {"error": str(ex)}, 0
+    except Exception as ex:
+        return 502, {"error": f"Upstream data error: {ex.__class__.__name__}"}, 0
+
+
+_default_service = CourseService()
+_default_limiter = RateLimiter(RATE_LIMIT_PER_MIN)
+
+
+def wsgi_app(environ, start_response):
+    path = environ.get("PATH_INFO", "/")
+    query = parse_qs(environ.get("QUERY_STRING", ""))
+    client_ip = (environ.get("HTTP_X_FORWARDED_FOR") or environ.get("REMOTE_ADDR") or "unknown").split(",")[0].strip()
+    status, payload, max_age = dispatch(_default_service, _default_limiter, path, query, client_ip)
+    body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    status_text = {200: "200 OK", 400: "400 Bad Request", 404: "404 Not Found",
+                   429: "429 Too Many Requests", 502: "502 Bad Gateway"}.get(status, f"{status} Error")
+    headers = [
+        ("Content-Type", "application/json; charset=utf-8"),
+        ("Content-Length", str(len(body))),
+        ("Cache-Control", f"public, max-age={max_age}" if max_age > 0 else "no-store"),
+    ]
+    start_response(status_text, headers)
+    return [body]
+
+
+def make_handler(service: CourseService, limiter: RateLimiter):
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            parsed = urlparse(self.path)
+            query = parse_qs(parsed.query)
+            client_ip = self.headers.get("X-Forwarded-For", self.client_address[0]).split(",")[0].strip()
+            status, payload, max_age = dispatch(service, limiter, parsed.path, query, client_ip)
+            body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", f"public, max-age={max_age}" if max_age > 0 else "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, fmt, *args):
+            sys.stderr.write(f"[opengolf-api] {self.address_string()} {fmt % args}\n")
+
+    return Handler
+
+
+def main():
+    ap = argparse.ArgumentParser(description="OpenGolf Course API Server")
+    ap.add_argument("--host", default="0.0.0.0")
+    ap.add_argument("--port", type=int, default=int(os.environ.get("PORT", "8080")))
+    ap.add_argument("--cache-dir", default=CACHE_DIR)
+    args = ap.parse_args()
+
+    service = CourseService(cache_dir=args.cache_dir)
+    limiter = RateLimiter(RATE_LIMIT_PER_MIN)
+    httpd = ThreadingHTTPServer((args.host, args.port), make_handler(service, limiter))
+    print(f"OpenGolf API v{SERVICE_VERSION} listening on http://{args.host}:{args.port} (cache: {args.cache_dir})")
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        httpd.server_close()
+
+
+if __name__ == "__main__":
+    main()

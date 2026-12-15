@@ -1,0 +1,25 @@
+# macOS & Python
+.DS_Store
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Garmin Connect IQ build outputs & keys
+app/bin/
+*.prg
+*.iq
+*.debug.xml
+*.der
+*.pem
+
+# Server runtime cache
+server/cache/
+
+# Personal local data & fixtures
+rounds/
+history/
+burns_raw.json
+burns_walk.gpx
+map_preview.png
+narrabundah_preview.png
