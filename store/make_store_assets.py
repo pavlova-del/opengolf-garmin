@@ -400,6 +400,17 @@ def draw_badge_pills(draw, cx, y, items):
         x += w + gap
 
 
+def save_store_png(img, out_path, max_bytes=145 * 1024):
+    rgb = img.convert("RGB")
+    rgb.save(out_path, "PNG", optimize=True, compress_level=9)
+    if os.path.getsize(out_path) > max_bytes:
+        # Use 256-color adaptive palette PNG so full resolution fits cleanly under Garmin's 150 KB cap
+        pal = rgb.convert("P", palette=Image.Palette.ADAPTIVE, colors=256)
+        pal.save(out_path, "PNG", optimize=True, compress_level=9)
+    size_kb = os.path.getsize(out_path) / 1024.0
+    print(f"Wrote {out_path} ({img.size[0]}x{img.size[1]}, {size_kb:.1f} KB)")
+
+
 def make_square_card(filename, eyebrow, headline, subtitle, watch_screen, pills, second_screen=None):
     W, H = 1080, 1080
     bg = make_background(W, H, 0.5, 0.62)
@@ -418,8 +429,7 @@ def make_square_card(filename, eyebrow, headline, subtitle, watch_screen, pills,
     draw_badge_pills(d, W // 2, 1020, pills)
 
     out_path = os.path.join(OUT_DIR, filename)
-    bg.convert("RGB").save(out_path, "PNG", optimize=True)
-    print(f"Wrote {out_path} ({W}x{H})")
+    save_store_png(bg, out_path)
 
 
 def make_hero_banner(filename, dist_screen, map_screen, card_screen):
@@ -452,8 +462,7 @@ def make_hero_banner(filename, dist_screen, map_screen, card_screen):
     draw_watch_frame(bg, 1052, 358, 198, map_screen)
 
     out_path = os.path.join(OUT_DIR, filename)
-    bg.convert("RGB").save(out_path, "PNG", optimize=True)
-    print(f"Wrote {out_path} ({W}x{H})")
+    save_store_png(bg, out_path)
 
 
 def main():
