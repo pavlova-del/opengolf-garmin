@@ -167,33 +167,73 @@ class CourseService:
         if cached is not None:
             return cached
 
-        q = (
-            f"[out:json][timeout:15];"
-            f'(way["leisure"="golf_course"](around:{radius_m},{lat:.5f},{lon:.5f});'
-            f'relation["leisure"="golf_course"](around:{radius_m},{lat:.5f},{lon:.5f}););'
-            f"out tags bb 25;"
-        )
-        elements = overpass_fast(q, timeout_s=10)
         courses = []
         seen = set()
-        for el in elements:
-            osm_id = f"{el.get('type')}/{el.get('id')}"
-            if osm_id in seen or not OSM_ID_RE.match(osm_id):
-                continue
-            name = (el.get("tags", {}).get("name") or "").strip()
-            bounds = el.get("bounds")
-            if not name or not bounds:
-                continue
-            seen.add(osm_id)
-            clat = (bounds["minlat"] + bounds["maxlat"]) / 2.0
-            clon = (bounds["minlon"] + bounds["maxlon"]) / 2.0
-            dist_m = round(haversine_m(lat, lon, clat, clon))
-            courses.append({
-                "id": osm_id,
-                "name": name,
-                "dist": dist_m,
-                "bbox": [bounds["minlat"], bounds["minlon"], bounds["maxlat"], bounds["maxlon"]],
-            })
+        try:
+            q = (
+                f"[out:json][timeout:10];"
+                f'(way["leisure"="golf_course"](around:{radius_m},{lat:.5f},{lon:.5f});'
+                f'relation["leisure"="golf_course"](around:{radius_m},{lat:.5f},{lon:.5f}););'
+                f"out tags bb 25;"
+            )
+            elements = overpass_fast(q, timeout_s=8)
+            for el in elements:
+                osm_id = f"{el.get('type')}/{el.get('id')}"
+                if osm_id in seen or not OSM_ID_RE.match(osm_id):
+                    continue
+                name = (el.get("tags", {}).get("name") or "").strip()
+                bounds = el.get("bounds")
+                if not name or not bounds:
+                    continue
+                seen.add(osm_id)
+                clat = (bounds["minlat"] + bounds["maxlat"]) / 2.0
+                clon = (bounds["minlon"] + bounds["maxlon"]) / 2.0
+                dist_m = round(haversine_m(lat, lon, clat, clon))
+                courses.append({
+                    "id": osm_id,
+                    "name": name,
+                    "dist": dist_m,
+                    "bbox": [bounds["minlat"], bounds["minlon"], bounds["maxlat"], bounds["maxlon"]],
+                })
+        except RuntimeError:
+            # Fallback to Nominatim bounded viewbox search when Overpass rate-limits cloud IPs.
+            r_km = radius_m / 1000.0
+            dlat = r_km / 111.0
+            dlon = r_km / (111.0 * max(0.1, math.cos(math.radians(lat))))
+            vb = f"{lon - dlon:.4f},{lat + dlat:.4f},{lon + dlon:.4f},{lat - dlat:.4f}"
+            r = requests.get(
+                NOMINATIM_URL,
+                params={"q": "golf course", "format": "geojson", "viewbox": vb, "bounded": "1", "limit": "25"},
+                headers={"User-Agent": USER_AGENT, "Accept": "application/json"},
+                timeout=12,
+            )
+            r.raise_for_status()
+            for f in r.json().get("features", []):
+                props = f.get("properties") or {}
+                bbox = f.get("bbox") or []
+                osm_type = props.get("osm_type")
+                osm_id_num = props.get("osm_id")
+                if osm_type not in ("way", "relation") or not osm_id_num or len(bbox) < 4:
+                    continue
+                osm_id = f"{osm_type}/{osm_id_num}"
+                if osm_id in seen:
+                    continue
+                if props.get("type") != "golf_course" and props.get("category") != "leisure":
+                    continue
+                name = (props.get("name") or "").strip()
+                if not name:
+                    continue
+                seen.add(osm_id)
+                w0, s0, e0, n0 = bbox[:4]
+                dist_m = round(haversine_m(lat, lon, (s0 + n0) / 2.0, (w0 + e0) / 2.0))
+                if dist_m <= radius_m * 1.25:
+                    courses.append({
+                        "id": osm_id,
+                        "name": name,
+                        "dist": dist_m,
+                        "bbox": [s0, w0, n0, e0],
+                    })
+
         courses.sort(key=lambda c: c["dist"])
         result = {"courses": courses[:20], "src": "OpenStreetMap contributors (ODbL)"}
         self.query_cache.set(key, result, QUERY_TTL_S)
