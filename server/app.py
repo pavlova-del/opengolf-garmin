@@ -173,7 +173,7 @@ class CourseService:
             f'relation["leisure"="golf_course"](around:{radius_m},{lat:.5f},{lon:.5f}););'
             f"out tags bb 25;"
         )
-        elements = overpass_fast(q, timeout_s=15)
+        elements = overpass_fast(q, timeout_s=10)
         courses = []
         seen = set()
         for el in elements:
@@ -267,51 +267,60 @@ class CourseService:
 
     def _fetch_osm_course(self, osm_type: str, osm_num: str):
         course = None
+        # 1. Fast course bbox lookup via Nominatim (<1s, avoids slow Overpass relation bb scans).
         try:
-            els = overpass_fast(f"[out:json][timeout:12];{osm_type}({osm_num});out tags bb;", timeout_s=15)
-            if els and "bounds" in els[0]:
-                course = els[0]
-        except RuntimeError:
-            pass
-        if course is None:
-            # Fast fallback via Nominatim lookup (returns bbox in <1s without Overpass load).
             prefix = "R" if osm_type == "relation" else "W"
             r = requests.get(
                 "https://nominatim.openstreetmap.org/lookup",
                 params={"osm_ids": f"{prefix}{osm_num}", "format": "geojson"},
                 headers={"User-Agent": USER_AGENT, "Accept": "application/json"},
-                timeout=15,
+                timeout=8,
             )
             r.raise_for_status()
             feats_geo = r.json().get("features") or []
-            if not feats_geo or len(feats_geo[0].get("bbox") or []) < 4:
+            if feats_geo and len(feats_geo[0].get("bbox") or []) >= 4:
+                f0 = feats_geo[0]
+                w0, s0, e0, n0 = f0["bbox"][:4]
+                course = {
+                    "type": osm_type,
+                    "id": int(osm_num),
+                    "tags": {"name": (f0.get("properties") or {}).get("name") or "Golf Course"},
+                    "bounds": {"minlat": s0, "minlon": w0, "maxlat": n0, "maxlon": e0},
+                }
+        except (requests.RequestException, ValueError):
+            pass
+
+        if course is None:
+            els = overpass_fast(f"[out:json][timeout:10];{osm_type}({osm_num});out tags bb;", timeout_s=10)
+            if not els or "bounds" not in els[0]:
                 raise LookupError("Golf course not found on OpenStreetMap")
-            f0 = feats_geo[0]
-            w0, s0, e0, n0 = f0["bbox"][:4]
-            course = {
-                "type": osm_type,
-                "id": int(osm_num),
-                "tags": {"name": (f0.get("properties") or {}).get("name") or "Golf Course"},
-                "bounds": {"minlat": s0, "minlon": w0, "maxlat": n0, "maxlon": e0},
-            }
+            course = els[0]
+
         s, w, n, e = extract_course.padded(course["bounds"])
-        try:
+        # 2. Fetch course golf features: try OSM main API first for normal-sized courses
+        #    (fast and reliable from cloud IPs), with fast Overpass failover for huge bboxes.
+        feats = None
+        if (n - s) <= 0.04 and (e - w) <= 0.04:
+            try:
+                all_els = extract_course.osm_api((s, w, n, e))
+                feats = [
+                    x for x in all_els
+                    if extract_course.is_feature(x)
+                    and x["bounds"]["maxlat"] >= s and x["bounds"]["minlat"] <= n
+                    and x["bounds"]["maxlon"] >= w and x["bounds"]["minlon"] <= e
+                ]
+            except (requests.RequestException, ValueError):
+                feats = None
+
+        if feats is None:
             feats = overpass_fast(
-                f"[out:json][timeout:25];"
+                f"[out:json][timeout:15];"
                 f'(way["golf"]({s},{w},{n},{e});'
                 f'relation["golf"]({s},{w},{n},{e});'
                 f'way["natural"="water"]({s},{w},{n},{e}););'
                 f"out geom;",
-                timeout_s=28,
+                timeout_s=12,
             )
-        except RuntimeError:
-            all_els = extract_course.osm_api((s, w, n, e))
-            feats = [
-                x for x in all_els
-                if extract_course.is_feature(x)
-                and x["bounds"]["maxlat"] >= s and x["bounds"]["minlat"] <= n
-                and x["bounds"]["maxlon"] >= w and x["bounds"]["minlon"] <= e
-            ]
         return course, feats
 
     @staticmethod

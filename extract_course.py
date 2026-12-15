@@ -53,10 +53,10 @@ def overpass(query):
     raise RuntimeError(f"all Overpass servers failed: {last}")
 
 
-def osm_api(bbox):
+def osm_api(bbox, timeout_s=20):
     """Download a bbox from the OSM main API, reshaped like Overpass `out geom`."""
     s, w, n, e = bbox
-    r = requests.get(OSM_API, params={"bbox": f"{w},{s},{e},{n}"}, headers=HEADERS, timeout=180)
+    r = requests.get(OSM_API, params={"bbox": f"{w},{s},{e},{n}"}, headers=HEADERS, timeout=timeout_s)
     r.raise_for_status()
     els = r.json()["elements"]
     nodes = {x["id"]: {"lat": x["lat"], "lon": x["lon"]} for x in els if x["type"] == "node"}
