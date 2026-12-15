@@ -1,6 +1,6 @@
 <?xml version="1.0"?>
 <iq:manifest xmlns:iq="http://www.garmin.com/xml/connectiq" version="3">
-    <iq:application id="5046d6786b71468484a5be32c1aef5ca" type="watch-app" name="@Strings.AppName" entry="GolfApp" launcherIcon="@Drawables.LauncherIcon" minApiLevel="3.3.0">
+    <iq:application id="c63c603d6b9646528dd00b7adab3610b" type="watch-app" name="@Strings.AppName" entry="GolfApp" launcherIcon="@Drawables.LauncherIcon" minApiLevel="3.3.0">
         <iq:products>
             <iq:product id="approachs50"/>
             <iq:product id="approachs7042mm"/>
