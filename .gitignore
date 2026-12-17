@@ -16,6 +16,11 @@ app/bin/
 # Server runtime cache
 server/cache/
 
+# AI extractor training data, model checkpoints & preview renders
+ai_extractor/data/
+ai_extractor/checkpoints/
+ai_extractor/out/
+
 # Personal local data & fixtures
 rounds/
 history/
