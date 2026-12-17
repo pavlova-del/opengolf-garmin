@@ -124,6 +124,33 @@ class CourseServerTests(unittest.TestCase):
         self.assertEqual(snap["top_courses"][0]["id"], "relation/2624314")
         self.assertEqual(snap["recent_issues"][0]["tags"], "h=0,g=0,t=2,f=1,b=0,w=1")
 
+    def test_dedupe_overlapping_osm_courses_prefers_full_relation(self):
+        items = [
+            {
+                "id": "way/295902655",
+                "name": "Timber Creek Golf",
+                "dist": 450,
+                "bbox": [30.665, -87.865, 30.668, -87.861],
+            },
+            {
+                "id": "relation/2624314",
+                "name": "Timber Creek Golf Club",
+                "dist": 600,
+                "bbox": [30.662, -87.872, 30.677, -87.855],
+            },
+            {
+                "id": "relation/3998673",
+                "name": "Quail Creek Golf Course",
+                "dist": 9000,
+                "bbox": [30.520, -87.890, 30.530, -87.875],
+            },
+        ]
+        deduped = CourseService._dedupe_courses(items)
+        self.assertEqual(len(deduped), 2)
+        self.assertEqual(deduped[0]["id"], "relation/2624314")
+        self.assertEqual(deduped[0]["dist"], 450)
+        self.assertEqual(deduped[1]["id"], "relation/3998673")
+
     def test_search_candidates_avoid_duplicate_golf_and_clean_addresses(self):
         c1 = CourseService._search_candidates("Holly Hills Municipal Golf Course")
         self.assertEqual(c1[0], "Holly Hills Municipal Golf Course")

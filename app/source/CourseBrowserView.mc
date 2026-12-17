@@ -141,6 +141,17 @@ function showCourseManager(round as Round?) as Void {
     }
 
     if (cached.size() > 0) {
+        var hasUnmapped = false;
+        for (var j = 0; j < cached.size(); j++) {
+            var hm = cached[j]["hasMaps"];
+            if (!(hm instanceof Boolean && (hm as Boolean))) {
+                hasUnmapped = true;
+                break;
+            }
+        }
+        if (hasUnmapped && $.getStringProp("apiBaseUrl").length() > 0) {
+            menu.addItem(new WatchUi.MenuItem("Download Maps", "Upgrade saved course", :upgrade_maps, null));
+        }
         menu.addItem(new WatchUi.MenuItem("Delete a Course", cached.size().toString() + " saved", :delete_menu, null));
     }
     if (round == null) {
@@ -165,6 +176,8 @@ class CourseManagerDelegate extends WatchUi.Menu2InputDelegate {
             startNearbySearch();
         } else if (id == :search) {
             startNameSearch();
+        } else if (id == :upgrade_maps) {
+            showUpgradeMapsMenu();
         } else if (id == :delete_menu) {
             showDeleteMenu();
         } else if (id == :about) {
@@ -232,6 +245,26 @@ class CourseManagerDelegate extends WatchUi.Menu2InputDelegate {
         flow.runSearch(query);
     }
 
+    private function showUpgradeMapsMenu() as Void {
+        var cached = CourseStore.listCourses();
+        var menu = new WatchUi.Menu2({:title => "Download Maps"});
+        var count = 0;
+        for (var i = 0; i < cached.size(); i++) {
+            var c = cached[i];
+            var hm = c["hasMaps"];
+            if (hm instanceof Boolean && (hm as Boolean)) {
+                continue;
+            }
+            menu.addItem(new WatchUi.MenuItem(c["name"] as String, (c["holes"] as Number).toString() + " holes", c["id"] as String, null));
+            count++;
+        }
+        if (count == 0) {
+            $.toast("All courses have maps");
+            return;
+        }
+        WatchUi.switchToView(menu, new $.UpgradeMapsDelegate(_round), WatchUi.SLIDE_LEFT);
+    }
+
     private function showDeleteMenu() as Void {
         var cached = CourseStore.listCourses();
         var menu = new WatchUi.Menu2({:title => "Delete Course"});
@@ -249,6 +282,26 @@ class CourseManagerDelegate extends WatchUi.Menu2InputDelegate {
             return;
         }
         WatchUi.switchToView(menu, new $.DeleteCourseDelegate(), WatchUi.SLIDE_LEFT);
+    }
+}
+
+class UpgradeMapsDelegate extends WatchUi.Menu2InputDelegate {
+
+    private var _round as Round?;
+
+    public function initialize(round as Round?) {
+        Menu2InputDelegate.initialize();
+        _round = round;
+    }
+
+    public function onSelect(item as MenuItem) as Void {
+        var id = item.getId();
+        if (id instanceof String) {
+            var entry = CourseStore.findEntry(id);
+            var name = entry != null && entry["name"] instanceof String ? (entry["name"] as String) : "Course";
+            var flow = new $.CourseDownloadFlow(_round);
+            flow.startDownload({"id" => id, "name" => name});
+        }
     }
 }
 
@@ -346,6 +399,12 @@ class CourseDownloadFlow {
         }
         var round = _round;
         if (round != null) {
+            if (course.id.equals(round.course.id)) {
+                round.refreshCourse(course);
+                WatchUi.popView(WatchUi.SLIDE_RIGHT);
+                $.toast(course.hasMaps ? "Maps updated" : course.label());
+                return;
+            }
             if (!round.isEmpty()) {
                 WatchUi.popView(WatchUi.SLIDE_RIGHT);
                 $.toast("Saved: " + course.label());

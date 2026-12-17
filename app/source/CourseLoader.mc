@@ -193,7 +193,13 @@ class CourseLoader {
                 return;
             }
         }
-        // Fallback to direct Overpass download.
+        // Server explicitly confirmed the course has no mapped holes/greens on OSM;
+        // stop immediately instead of wasting time retrying Overpass mirrors.
+        if (code == 404) {
+            finishCourse(null, "Not mapped on OSM");
+            return;
+        }
+        // Fallback to direct Overpass download when our API server is unreachable/busy.
         _mirrorIdx = 0;
         startOverpassDownload();
     }
@@ -275,9 +281,13 @@ class CourseLoader {
             return;
         }
         reportProgress("Searching OSM...");
+        var q = _query;
+        if (q.toLower().find("golf") == null) {
+            q = q + " golf";
+        }
         Communications.makeWebRequest(
             NOMINATIM_URL,
-            {"q" => _query + " golf", "format" => "geojson", "limit" => "10"},
+            {"q" => q, "format" => "geojson", "limit" => "10"},
             jsonGetOptions(),
             method(:onNominatimSearch)
         );

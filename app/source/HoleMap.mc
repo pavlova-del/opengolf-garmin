@@ -115,6 +115,13 @@ class HoleMap {
         return [Math.round(_sx + (x - _cx) * _kx).toNumber(), Math.round(_sy - (y - _cy) * _ky).toNumber()];
     }
 
+    //! Inverse of toScreen: screen pixel (px, py) to local metres [x, y].
+    public function fromScreen(px as Number, py as Number) as Array<Float> {
+        var lx = _kx != 0.0f ? (_cx + (px - _sx).toFloat() / _kx) : _cx;
+        var ly = _ky != 0.0f ? (_cy - (py - _sy).toFloat() / _ky) : _cy;
+        return [lx, ly] as Array<Float>;
+    }
+
     //! GPS position in radians to local metres.
     public function toLocal(pos as Array<Double>) as Array<Float> {
         var east = (pos[1] - _oLon) * _cosLat * EARTH_RADIUS_M;

@@ -377,12 +377,71 @@ class CourseService:
                         "bbox": [bounds["minlat"], bounds["minlon"], bounds["maxlat"], bounds["maxlon"]],
                     })
 
+        courses = self._dedupe_courses(courses)
         courses.sort(key=lambda c: c["dist"])
         if courses and diag is not None:
             diag["top"] = courses[0]["name"]
         result = {"courses": courses[:20], "src": "OpenStreetMap contributors (ODbL)"}
         self.query_cache.set(key, result, QUERY_TTL_S)
         return result
+
+    @staticmethod
+    def _dedupe_courses(items: list) -> list:
+        """Merge overlapping OSM duplicate course entries (e.g. empty sub-way inside full relation)."""
+        def box_area(b):
+            return max(0.0, (b[2] - b[0])) * max(0.0, (b[3] - b[1]))
+
+        def overlap_ratio(b1, b2):
+            ds = min(b1[2], b2[2]) - max(b1[0], b2[0])
+            dw = min(b1[3], b2[3]) - max(b1[1], b2[1])
+            if ds <= 0.0 or dw <= 0.0:
+                return 0.0
+            inter = ds * dw
+            min_a = min(box_area(b1), box_area(b2))
+            return (inter / min_a) if min_a > 0.0 else 0.0
+
+        def name_tokens(name: str) -> set:
+            stop = {"golf", "course", "club", "country", "links", "municipal", "the", "of", "and", "gc", "cc"}
+            words = re.findall(r"[a-z0-9]+", (name or "").lower())
+            return {w for w in words if len(w) >= 3 and w not in stop}
+
+        def quality_score(it):
+            area = box_area(it["bbox"])
+            is_rel = 1 if str(it.get("id", "")).startswith("relation/") else 0
+            # Prefer significantly larger course polygons; break close ties in favour of relations.
+            return (area * (1.35 if is_rel else 1.0), is_rel)
+
+        kept = []
+        for item in items:
+            b = item.get("bbox")
+            if not b or len(b) < 4:
+                kept.append(item)
+                continue
+            toks = name_tokens(item.get("name", ""))
+            merged = False
+            for idx, existing in enumerate(kept):
+                eb = existing.get("bbox")
+                if not eb or len(eb) < 4:
+                    continue
+                ratio = overlap_ratio(b, eb)
+                if ratio <= 0.0:
+                    continue
+                etoks = name_tokens(existing.get("name", ""))
+                same_name = bool(toks and etoks and (toks & etoks))
+                if ratio >= 0.70 or (ratio >= 0.25 and same_name):
+                    if quality_score(item) > quality_score(existing):
+                        # Preserve shortest distance if present.
+                        if "dist" in existing and "dist" in item:
+                            item = dict(item)
+                            item["dist"] = min(item["dist"], existing["dist"])
+                        kept[idx] = item
+                    elif "dist" in existing and "dist" in item:
+                        existing["dist"] = min(existing["dist"], item["dist"])
+                    merged = True
+                    break
+            if not merged:
+                kept.append(item)
+        return kept
 
     @staticmethod
     def _search_candidates(query: str) -> list:
@@ -463,6 +522,8 @@ class CourseService:
                 golf_items.append(item)
             else:
                 other_items.append(item)
+        golf_items = self._dedupe_courses(golf_items)
+        other_items = self._dedupe_courses(other_items)
         if diag is not None:
             if matched_q and matched_q.lower() != q.lower():
                 diag["matched_q"] = matched_q

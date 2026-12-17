@@ -362,3 +362,31 @@ function testPuttsRaiseScore(logger as Logger) as Boolean {
     round.finish(false);
     return start && raised && lowered;
 }
+
+(:test)
+function testLastShotDistanceAndTapProjection(logger as Logger) as Boolean {
+    Storage.deleteValue("scores");
+    Storage.deleteValue("counts");
+    Storage.deleteValue("courseId");
+    var course = new $.Course($.makeTestCourseData("way/9", "Shot Test"), -1);
+    var round = new $.Round(course);
+    var tee = course.point(0, "tee") as Array<Number>;
+    round.pos = $.testPos(tee, 0.0);
+    round.addStroke();
+    round.pos = $.testPos(tee, 185.0);
+    var shotM = round.lastShotDistanceM();
+    var shotOk = shotM != null && shotM >= 183 && shotM <= 187;
+    round.setHole(1);
+    var clearedOnHole = round.lastShotDistanceM() == null;
+    round.finish(false);
+
+    // Touch tap screen -> local metres inverse round-trip on AMOLED (454px) and MIP (260px).
+    var mapData = $.makeTestHoleMapData();
+    var m454 = new $.HoleMap(course.id, 0, mapData, false, 454, 454);
+    var pt = [18.0f, 240.0f] as Array<Float>;
+    var scr = m454.toScreen(pt[0], pt[1]);
+    var back = m454.fromScreen(scr[0], scr[1]);
+    var tapOk = $.localDistance(pt, back) <= 3;
+
+    return shotOk && clearedOnHole && tapOk;
+}

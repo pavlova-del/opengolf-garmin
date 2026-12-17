@@ -68,12 +68,17 @@ class DistanceView extends WatchUi.View {
         dc.setColor(Graphics.COLOR_DK_GRAY, Graphics.COLOR_TRANSPARENT);
         dc.drawText(cx + (w * 0.36f).toNumber(), midY, Graphics.FONT_XTINY, $.unitShort(), vc);
 
-        // Bottom line: strokes on this hole so far, else the round score, else course name.
+        // Bottom line: live shot distance & stroke count on this hole, else round score, else course name.
         var t = $.totals(r.course.pars(), r.scores);
         var count = r.countOn(i);
         var status = "";
         if (count > 0) {
-            status = count + (count == 1 ? " stroke" : " strokes");
+            var shotM = r.lastShotDistanceM();
+            if (shotM != null && shotM >= 5) {
+                status = "#" + count + "  Shot " + $.formatDist(shotM) + " " + $.unitShort();
+            } else {
+                status = count + (count == 1 ? " stroke" : " strokes");
+            }
         } else if ((t[:thru] as Number) > 0) {
             status = $.toParString(t[:strokes] - t[:par]) + " thru " + t[:thru];
         } else {
@@ -148,6 +153,9 @@ function showRoundMenu(round as Round) as Void {
         menu.addItem(new WatchUi.MenuItem("Remove a stroke", "Counted " + count + " on this hole", :undo, null));
     }
     menu.addItem(new WatchUi.MenuItem("Change hole", "Hole " + holeNum, :hole, null));
+    if (!round.course.hasMaps && $.getStringProp("apiBaseUrl").length() > 0) {
+        menu.addItem(new WatchUi.MenuItem("Download Maps", "Fetch vector hole maps", :refresh_maps, null));
+    }
     menu.addItem(new WatchUi.MenuItem("Courses", round.course.label(), :course, null));
     menu.addItem(new WatchUi.MenuItem("Scorecard", null, :card, null));
     menu.addItem(new WatchUi.MenuItem("Finish round", null, :finish, null));
@@ -173,6 +181,9 @@ class RoundMenuDelegate extends WatchUi.Menu2InputDelegate {
             _round.removeStroke();
             WatchUi.popView(WatchUi.SLIDE_DOWN);
             $.toast(_round.countOn(_round.hole) + " strokes");
+        } else if (id == :refresh_maps) {
+            var flow = new $.CourseDownloadFlow(_round);
+            flow.startDownload({"id" => _round.course.id, "name" => _round.course.name});
         } else if (id == :course) {
             WatchUi.popView(WatchUi.SLIDE_DOWN);
             $.showCourseManager(_round);

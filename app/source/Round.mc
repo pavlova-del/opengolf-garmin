@@ -31,6 +31,9 @@ class Round {
     public var pos as Array<Double>?;
     public var quality as Number = Position.QUALITY_NOT_AVAILABLE;
     public var finished as Boolean = false;
+    //! Position where the most recent stroke on the current hole was counted.
+    public var lastShotPos as Array<Double>?;
+    public var lastShotHole as Number = -1;
     //! Strokes counted with START on each hole, putts included.
     private var _counts as Array<Number>;
     private var _advance as AdvanceDetector;
@@ -71,10 +74,19 @@ class Round {
         scores = new [course.count()] as Array<Array<Number>?>;
         _counts = zeros(course.count());
         hole = 0;
+        lastShotPos = null;
+        lastShotHole = -1;
         _advance.reset();
         _located = false;
         CourseStore.setActiveCourseId(course.id);
         persist();
+    }
+
+    //! Reload the current course object in place (e.g. after downloading hole maps mid-round).
+    public function refreshCourse(updated as Course) as Void {
+        if (updated.id.equals(course.id) && updated.count() == course.count()) {
+            course = updated;
+        }
     }
 
     //! True when no hole has been scored and no stroke counted, so switching course is safe.
@@ -110,9 +122,21 @@ class Round {
             }
         }
         _counts[hole] += 1;
+        if (p != null) {
+            lastShotPos = [p[0], p[1]] as Array<Double>;
+            lastShotHole = hole;
+        }
         setStrokeFields(course.holeNumber(hole), _counts[hole], 0);
         persist();
         return done;
+    }
+
+    //! Live metres walked from the most recent stroke on the current hole, or null.
+    public function lastShotDistanceM() as Number? {
+        if (lastShotPos == null || lastShotHole != hole || pos == null) {
+            return null;
+        }
+        return $.distanceBetweenRad(pos, lastShotPos);
     }
 
     //! Take back the last stroke on this hole. The activity can't be rewritten, so
@@ -121,6 +145,10 @@ class Round {
         if (_counts[hole] > 0) {
             setStrokeFields(course.holeNumber(hole), _counts[hole], 1);
             _counts[hole] -= 1;
+            if (_counts[hole] == 0 && lastShotHole == hole) {
+                lastShotPos = null;
+                lastShotHole = -1;
+            }
             persist();
         }
     }
@@ -258,6 +286,10 @@ class Round {
             return;
         }
         hole = (i + n) % n;
+        if (lastShotHole != hole) {
+            lastShotPos = null;
+            lastShotHole = -1;
+        }
         _advance.reset();
         persist();
     }

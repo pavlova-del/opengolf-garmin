@@ -7,7 +7,7 @@ import Toybox.WatchUi;
 
 //! Shown in the round menu and About screen.
 //! Bump it with the version you enter when uploading to the Connect IQ store.
-const APP_VERSION = "3.0.1";
+const APP_VERSION = "3.1.0";
 
 //! True while the distance or map screen is on top, i.e. not mid-menu or mid-score.
 var mainScreenShown as Boolean = false;

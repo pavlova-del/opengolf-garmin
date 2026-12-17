@@ -137,3 +137,23 @@ function distanceTo(pos as Array<Double>?, e6 as Array<Number>?) as Number? {
     }
     return Math.round(2 * EARTH_RADIUS_M * Math.asin(Math.sqrt(a))).toNumber();
 }
+
+//! Great-circle distance in whole metres between two positions in radians.
+function distanceBetweenRad(a as Array<Double>?, b as Array<Double>?) as Number? {
+    if (a == null || b == null) {
+        return null;
+    }
+    var lat1 = a[0];
+    var lat2 = b[0];
+    var dLat = lat2 - lat1;
+    var dLon = b[1] - a[1];
+    var s1 = Math.sin(dLat / 2);
+    var s2 = Math.sin(dLon / 2);
+    var h = s1 * s1 + Math.cos(lat1) * Math.cos(lat2) * s2 * s2;
+    if (h < 0.0d) {
+        h = 0.0d;
+    } else if (h > 1.0d) {
+        h = 1.0d;
+    }
+    return Math.round(2 * EARTH_RADIUS_M * Math.asin(Math.sqrt(h))).toNumber();
+}

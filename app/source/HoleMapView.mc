@@ -18,10 +18,12 @@ class HoleMapView extends WatchUi.View {
     private const TARGET_AHEAD_MAX_M = 150.0;
 
     public var targetS as Float?;
+    public var targetPt as Array<Float>?;
     private var _round as Round;
     private var _map as HoleMap?;
     private var _loadedHole as Number = -1;
     private var _loadedCourseId as String = "";
+    private var _loadedHasMaps as Boolean = false;
 
     public function initialize(round as Round) {
         View.initialize();
@@ -36,28 +38,80 @@ class HoleMapView extends WatchUi.View {
         mainScreenShown = false;
     }
 
+    public function hasTarget() as Boolean {
+        return targetS != null || targetPt != null;
+    }
+
+    public function clearTarget() as Void {
+        targetS = null;
+        targetPt = null;
+        WatchUi.requestUpdate();
+    }
+
     public function toggleTarget() as Void {
         var map = _map;
-        if (targetS != null || map == null) {
+        if (hasTarget() || map == null) {
             targetS = null;
+            targetPt = null;
         } else {
             // Start halfway between you and the green, at most 150 m ahead.
             var pos = _round.pos;
             var from = pos != null ? clampS(map.toLocal(pos)[1], map) : 0.0;
             var ahead = (map.length - from) / 2;
             targetS = from + (ahead > TARGET_AHEAD_MAX_M ? TARGET_AHEAD_MAX_M : ahead);
+            targetPt = null;
         }
+        WatchUi.requestUpdate();
+    }
+
+    //! Touchscreen tap: drop the yellow target pin anywhere on the hole map
+    //! (bunker lip, water carry, layup zone), or tap near the current pin to clear it.
+    public function setTargetAtScreen(px as Number, py as Number) as Void {
+        var map = _map;
+        if (map == null) {
+            return;
+        }
+        var cur = currentTarget(map);
+        if (cur != null) {
+            var curPx = map.toScreen(cur[0], cur[1]);
+            var dx = px - curPx[0];
+            var dy = py - curPx[1];
+            if (dx * dx + dy * dy <= 484) {
+                clearTarget();
+                return;
+            }
+        }
+        targetPt = map.fromScreen(px, py);
+        targetS = null;
         WatchUi.requestUpdate();
     }
 
     //! +1 moves the target towards the green, -1 back towards the tee.
     public function moveTarget(dir as Number) as Void {
         var map = _map;
+        if (map == null) {
+            return;
+        }
         var s = targetS;
-        if (map != null && s != null) {
+        if (s != null) {
             targetS = clampS(s + dir * TARGET_STEP_M, map);
             WatchUi.requestUpdate();
+        } else if (targetPt != null) {
+            var baseS = clampS(targetPt[1], map);
+            targetS = clampS(baseS + dir * TARGET_STEP_M, map);
+            targetPt = null;
+            WatchUi.requestUpdate();
         }
+    }
+
+    private function currentTarget(map as HoleMap) as Array<Float>? {
+        if (targetPt != null) {
+            return targetPt;
+        }
+        if (targetS != null) {
+            return map.pointAlong(targetS);
+        }
+        return null;
     }
 
     public function onUpdate(dc as Dc) as Void {
@@ -67,11 +121,13 @@ class HoleMapView extends WatchUi.View {
         var cx = w / 2;
         var cy = h / 2;
 
-        if (_loadedHole != r.hole || !_loadedCourseId.equals(r.course.id)) {
+        if (_loadedHole != r.hole || !_loadedCourseId.equals(r.course.id) || _loadedHasMaps != r.course.hasMaps) {
             _map = null;
             _loadedHole = r.hole;
             _loadedCourseId = r.course.id;
+            _loadedHasMaps = r.course.hasMaps;
             targetS = null;
+            targetPt = null;
             var raw = CourseStore.loadHoleMapData(r.course.slot, r.hole);
             if (raw != null) {
                 _map = new $.HoleMap(r.course.id, r.hole, raw, false, w, h);
@@ -114,9 +170,8 @@ class HoleMapView extends WatchUi.View {
         var green = map.mid;
         var holeNum = r.course.holeNumber(r.hole);
 
-        var s = targetS;
-        if (s != null) {
-            var target = map.pointAlong(s);
+        var target = currentTarget(map);
+        if (target != null) {
             var t = map.toScreen(target[0], target[1]);
             var g = map.toScreen(green[0], green[1]);
             dc.setPenWidth(2);
@@ -293,7 +348,7 @@ class HoleMapDelegate extends WatchUi.BehaviorDelegate {
     }
 
     public function onPreviousPage() as Boolean {
-        if (_view.targetS != null) {
+        if (_view.hasTarget()) {
             _view.moveTarget(1);
         } else {
             $.showDistances(_round, WatchUi.SLIDE_DOWN);
@@ -302,7 +357,7 @@ class HoleMapDelegate extends WatchUi.BehaviorDelegate {
     }
 
     public function onNextPage() as Boolean {
-        if (_view.targetS != null) {
+        if (_view.hasTarget()) {
             _view.moveTarget(-1);
         } else {
             $.showDistances(_round, WatchUi.SLIDE_UP);
@@ -315,9 +370,15 @@ class HoleMapDelegate extends WatchUi.BehaviorDelegate {
         return true;
     }
 
+    public function onTap(clickEvent as ClickEvent) as Boolean {
+        var xy = clickEvent.getCoordinates();
+        _view.setTargetAtScreen(xy[0], xy[1]);
+        return true;
+    }
+
     public function onBack() as Boolean {
-        if (_view.targetS != null) {
-            _view.toggleTarget();
+        if (_view.hasTarget()) {
+            _view.clearTarget();
         } else {
             $.showRoundMenu(_round);
         }
