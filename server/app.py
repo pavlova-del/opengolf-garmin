@@ -307,44 +307,49 @@ class CourseService:
         s_b, w_b, n_b, e_b = lat - dlat, lon - dlon, lat + dlat, lon + dlon
 
         # 1. Fast multilingual Nominatim bounded viewbox lookup (~1s vs Overpass slow around: scans).
-        try:
-            vb = f"{w_b:.4f},{n_b:.4f},{e_b:.4f},{s_b:.4f}"
-            r = requests.get(
-                NOMINATIM_URL,
-                params={"q": "[leisure=golf_course]", "format": "geojson", "viewbox": vb, "bounded": "1", "limit": "40"},
-                headers={"User-Agent": USER_AGENT, "Accept": "application/json"},
-                timeout=8,
-            )
-            r.raise_for_status()
-            for f in r.json().get("features", []):
-                props = f.get("properties") or {}
-                bbox = f.get("bbox") or []
-                osm_type = props.get("osm_type")
-                osm_id_num = props.get("osm_id")
-                if osm_type not in ("way", "relation") or not osm_id_num or len(bbox) < 4:
-                    continue
-                osm_id = f"{osm_type}/{osm_id_num}"
-                if osm_id in seen:
-                    continue
-                if props.get("type") != "golf_course" and props.get("category") != "leisure":
-                    continue
-                name = (props.get("name") or "").strip()
-                if not name:
-                    continue
-                seen.add(osm_id)
-                w0, s0, e0, n0 = bbox[:4]
-                dist_m = round(haversine_m(lat, lon, (s0 + n0) / 2.0, (w0 + e0) / 2.0))
-                if dist_m <= radius_m * 1.25:
-                    courses.append({
-                        "id": osm_id,
-                        "name": name,
-                        "dist": dist_m,
-                        "bbox": [s0, w0, n0, e0],
-                    })
-            if courses and diag is not None:
-                diag["src"] = "nominatim"
-        except (requests.RequestException, ValueError):
-            pass
+        nominatim_ok = False
+        vb = f"{w_b:.4f},{n_b:.4f},{e_b:.4f},{s_b:.4f}"
+        for nom_q in ("[leisure=golf_course]", "golf course"):
+            if courses:
+                break
+            try:
+                r = requests.get(
+                    NOMINATIM_URL,
+                    params={"q": nom_q, "format": "geojson", "viewbox": vb, "bounded": "1", "limit": "40"},
+                    headers={"User-Agent": USER_AGENT, "Accept": "application/json"},
+                    timeout=8,
+                )
+                r.raise_for_status()
+                nominatim_ok = True
+                for f in r.json().get("features", []):
+                    props = f.get("properties") or {}
+                    bbox = f.get("bbox") or []
+                    osm_type = props.get("osm_type")
+                    osm_id_num = props.get("osm_id")
+                    if osm_type not in ("way", "relation") or not osm_id_num or len(bbox) < 4:
+                        continue
+                    osm_id = f"{osm_type}/{osm_id_num}"
+                    if osm_id in seen:
+                        continue
+                    if props.get("type") != "golf_course" and props.get("category") != "leisure":
+                        continue
+                    name = (props.get("name") or "").strip()
+                    if not name:
+                        continue
+                    seen.add(osm_id)
+                    w0, s0, e0, n0 = bbox[:4]
+                    dist_m = round(haversine_m(lat, lon, (s0 + n0) / 2.0, (w0 + e0) / 2.0))
+                    if dist_m <= radius_m * 1.25:
+                        courses.append({
+                            "id": osm_id,
+                            "name": name,
+                            "dist": dist_m,
+                            "bbox": [s0, w0, n0, e0],
+                        })
+                if courses and diag is not None:
+                    diag["src"] = "nominatim"
+            except (requests.RequestException, ValueError):
+                pass
 
         # 2. Fallback to Overpass spatial bbox query if Nominatim failed or returned nothing.
         if not courses:
@@ -354,28 +359,34 @@ class CourseService:
                 f'relation["leisure"="golf_course"]({s_b:.4f},{w_b:.4f},{n_b:.4f},{e_b:.4f}););'
                 f"out tags bb 25;"
             )
-            elements = overpass_fast(q, timeout_s=8)
-            if diag is not None:
-                diag["src"] = "overpass"
-            for el in elements:
-                osm_id = f"{el.get('type')}/{el.get('id')}"
-                if osm_id in seen or not OSM_ID_RE.match(osm_id):
-                    continue
-                name = (el.get("tags", {}).get("name") or "").strip()
-                bounds = el.get("bounds")
-                if not name or not bounds:
-                    continue
-                seen.add(osm_id)
-                clat = (bounds["minlat"] + bounds["maxlat"]) / 2.0
-                clon = (bounds["minlon"] + bounds["maxlon"]) / 2.0
-                dist_m = round(haversine_m(lat, lon, clat, clon))
-                if dist_m <= radius_m * 1.25:
-                    courses.append({
-                        "id": osm_id,
-                        "name": name,
-                        "dist": dist_m,
-                        "bbox": [bounds["minlat"], bounds["minlon"], bounds["maxlat"], bounds["maxlon"]],
-                    })
+            try:
+                elements = overpass_fast(q, timeout_s=8)
+                if diag is not None:
+                    diag["src"] = "overpass"
+                for el in elements:
+                    osm_id = f"{el.get('type')}/{el.get('id')}"
+                    if osm_id in seen or not OSM_ID_RE.match(osm_id):
+                        continue
+                    name = (el.get("tags", {}).get("name") or "").strip()
+                    bounds = el.get("bounds")
+                    if not name or not bounds:
+                        continue
+                    seen.add(osm_id)
+                    clat = (bounds["minlat"] + bounds["maxlat"]) / 2.0
+                    clon = (bounds["minlon"] + bounds["maxlon"]) / 2.0
+                    dist_m = round(haversine_m(lat, lon, clat, clon))
+                    if dist_m <= radius_m * 1.25:
+                        courses.append({
+                            "id": osm_id,
+                            "name": name,
+                            "dist": dist_m,
+                            "bbox": [bounds["minlat"], bounds["minlon"], bounds["maxlat"], bounds["maxlon"]],
+                        })
+            except RuntimeError:
+                if not nominatim_ok:
+                    raise
+                if diag is not None:
+                    diag["src"] = "nominatim_empty"
 
         courses = self._dedupe_courses(courses)
         courses.sort(key=lambda c: c["dist"])
