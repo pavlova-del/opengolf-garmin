@@ -44,8 +44,8 @@ SERVICE_VERSION = "3.0.0"
 OSM_ID_RE = re.compile(r"^(way|relation)/(\d{1,12})$")
 NOMINATIM_URL = "https://nominatim.openstreetmap.org/search"
 OVERPASS_MIRRORS = [
-    "https://maps.mail.ru/osm/tools/overpass/api/interpreter",
     "https://overpass-api.de/api/interpreter",
+    "https://maps.mail.ru/osm/tools/overpass/api/interpreter",
     "https://overpass.kumi.systems/api/interpreter",
 ]
 USER_AGENT = f"OpenGolf-API/{SERVICE_VERSION} (+https://openstreetmap.org/copyright)"
@@ -169,43 +169,19 @@ class CourseService:
 
         courses = []
         seen = set()
+        r_km = radius_m / 1000.0
+        dlat = r_km / 111.0
+        dlon = r_km / (111.0 * max(0.1, math.cos(math.radians(lat))))
+        s_b, w_b, n_b, e_b = lat - dlat, lon - dlon, lat + dlat, lon + dlon
+
+        # 1. Fast multilingual Nominatim bounded viewbox lookup (~1s vs Overpass slow around: scans).
         try:
-            q = (
-                f"[out:json][timeout:10];"
-                f'(way["leisure"="golf_course"](around:{radius_m},{lat:.5f},{lon:.5f});'
-                f'relation["leisure"="golf_course"](around:{radius_m},{lat:.5f},{lon:.5f}););'
-                f"out tags bb 25;"
-            )
-            elements = overpass_fast(q, timeout_s=8)
-            for el in elements:
-                osm_id = f"{el.get('type')}/{el.get('id')}"
-                if osm_id in seen or not OSM_ID_RE.match(osm_id):
-                    continue
-                name = (el.get("tags", {}).get("name") or "").strip()
-                bounds = el.get("bounds")
-                if not name or not bounds:
-                    continue
-                seen.add(osm_id)
-                clat = (bounds["minlat"] + bounds["maxlat"]) / 2.0
-                clon = (bounds["minlon"] + bounds["maxlon"]) / 2.0
-                dist_m = round(haversine_m(lat, lon, clat, clon))
-                courses.append({
-                    "id": osm_id,
-                    "name": name,
-                    "dist": dist_m,
-                    "bbox": [bounds["minlat"], bounds["minlon"], bounds["maxlat"], bounds["maxlon"]],
-                })
-        except RuntimeError:
-            # Fallback to Nominatim bounded viewbox search when Overpass rate-limits cloud IPs.
-            r_km = radius_m / 1000.0
-            dlat = r_km / 111.0
-            dlon = r_km / (111.0 * max(0.1, math.cos(math.radians(lat))))
-            vb = f"{lon - dlon:.4f},{lat + dlat:.4f},{lon + dlon:.4f},{lat - dlat:.4f}"
+            vb = f"{w_b:.4f},{n_b:.4f},{e_b:.4f},{s_b:.4f}"
             r = requests.get(
                 NOMINATIM_URL,
-                params={"q": "golf course", "format": "geojson", "viewbox": vb, "bounded": "1", "limit": "25"},
+                params={"q": "[leisure=golf_course]", "format": "geojson", "viewbox": vb, "bounded": "1", "limit": "40"},
                 headers={"User-Agent": USER_AGENT, "Accept": "application/json"},
-                timeout=12,
+                timeout=8,
             )
             r.raise_for_status()
             for f in r.json().get("features", []):
@@ -232,6 +208,37 @@ class CourseService:
                         "name": name,
                         "dist": dist_m,
                         "bbox": [s0, w0, n0, e0],
+                    })
+        except (requests.RequestException, ValueError):
+            pass
+
+        # 2. Fallback to Overpass spatial bbox query if Nominatim failed or returned nothing.
+        if not courses:
+            q = (
+                f"[out:json][timeout:8];"
+                f'(way["leisure"="golf_course"]({s_b:.4f},{w_b:.4f},{n_b:.4f},{e_b:.4f});'
+                f'relation["leisure"="golf_course"]({s_b:.4f},{w_b:.4f},{n_b:.4f},{e_b:.4f}););'
+                f"out tags bb 25;"
+            )
+            elements = overpass_fast(q, timeout_s=8)
+            for el in elements:
+                osm_id = f"{el.get('type')}/{el.get('id')}"
+                if osm_id in seen or not OSM_ID_RE.match(osm_id):
+                    continue
+                name = (el.get("tags", {}).get("name") or "").strip()
+                bounds = el.get("bounds")
+                if not name or not bounds:
+                    continue
+                seen.add(osm_id)
+                clat = (bounds["minlat"] + bounds["maxlat"]) / 2.0
+                clon = (bounds["minlon"] + bounds["maxlon"]) / 2.0
+                dist_m = round(haversine_m(lat, lon, clat, clon))
+                if dist_m <= radius_m * 1.25:
+                    courses.append({
+                        "id": osm_id,
+                        "name": name,
+                        "dist": dist_m,
+                        "bbox": [bounds["minlat"], bounds["minlon"], bounds["maxlat"], bounds["maxlon"]],
                     })
 
         courses.sort(key=lambda c: c["dist"])

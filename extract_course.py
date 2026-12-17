@@ -194,11 +194,48 @@ def centroid(ring):
     return (cx / (6 * a), cy / (6 * a))
 
 
+def bbox_of(pts):
+    xs = [p[0] for p in pts]
+    ys = [p[1] for p in pts]
+    return (min(xs), min(ys), max(xs), max(ys))
+
+
+def bbox_dist_sq(b1, b2):
+    dx = 0.0
+    if b1[2] < b2[0]:
+        dx = b2[0] - b1[2]
+    elif b2[2] < b1[0]:
+        dx = b1[0] - b2[2]
+    dy = 0.0
+    if b1[3] < b2[1]:
+        dy = b2[1] - b1[3]
+    elif b2[3] < b1[1]:
+        dy = b1[1] - b2[3]
+    return dx * dx + dy * dy
+
+
+def point_bbox_dist_sq(px, py, box):
+    dx = 0.0
+    if px < box[0]:
+        dx = box[0] - px
+    elif px > box[2]:
+        dx = px - box[2]
+    dy = 0.0
+    if py < box[1]:
+        dy = box[1] - py
+    elif py > box[3]:
+        dy = py - box[3]
+    return dx * dx + dy * dy
+
+
 def inside(p, ring):
-    x, y, res = p[0], p[1], False
-    for (x1, y1), (x2, y2) in edges(ring):
+    x, y = p[0], p[1]
+    res = False
+    x1, y1 = ring[-1]
+    for x2, y2 in ring:
         if (y1 > y) != (y2 > y) and x < x1 + (y - y1) * (x2 - x1) / (y2 - y1):
             res = not res
+        x1, y1 = x2, y2
     return res
 
 
@@ -237,20 +274,45 @@ def dist(a, b):
 
 def edge_dist(p, ring):
     """Distance from p to the nearest point on the ring's boundary."""
-    best = math.inf
-    for (x1, y1), (x2, y2) in edges(ring):
+    px, py = p[0], p[1]
+    best2 = math.inf
+    x1, y1 = ring[-1]
+    for x2, y2 in ring:
         ex, ey = x2 - x1, y2 - y1
         l2 = ex * ex + ey * ey
-        t = 0 if l2 == 0 else max(0, min(1, ((p[0] - x1) * ex + (p[1] - y1) * ey) / l2))
-        best = min(best, dist(p, (x1 + t * ex, y1 + t * ey)))
-    return best
+        if l2 == 0.0:
+            dx, dy = px - x1, py - y1
+        else:
+            t = ((px - x1) * ex + (py - y1) * ey) / l2
+            if t <= 0.0:
+                dx, dy = px - x1, py - y1
+            elif t >= 1.0:
+                dx, dy = px - x2, py - y2
+            else:
+                dx, dy = px - (x1 + t * ex), py - (y1 + t * ey)
+        d2 = dx * dx + dy * dy
+        if d2 < best2:
+            best2 = d2
+        x1, y1 = x2, y2
+    return math.sqrt(best2)
 
 
-def gap(p, rings):
+def gap(p, rings, rboxes=None):
     """0 if p is inside any ring, else distance to the nearest edge."""
-    if any(inside(p, r) for r in rings):
-        return 0.0
-    return min(edge_dist(p, r) for r in rings)
+    px, py = p[0], p[1]
+    if rboxes is None:
+        if any(inside(p, r) for r in rings):
+            return 0.0
+        return min(edge_dist(p, r) for r in rings)
+    best = math.inf
+    for r, rb in zip(rings, rboxes):
+        if rb[0] <= px <= rb[2] and rb[1] <= py <= rb[3] and inside(p, r):
+            return 0.0
+        if point_bbox_dist_sq(px, py, rb) < best * best:
+            d = edge_dist(p, r)
+            if d < best:
+                best = d
+    return best
 
 
 # ---------------------------------------------------------------- Hole map --
@@ -277,7 +339,10 @@ LABEL_HALF_PX = (34, 40)
 def place_labels(shapes):
     """Screen positions for the left and right distance labels that cover as
     little of the drawing as possible, preferring mid-height and level pairs."""
-    polys = [[(s[1 + 2 * j], s[2 + 2 * j]) for j in range(len(s) // 2)] for s in shapes]
+    poly_boxes = []
+    for s in shapes:
+        p = [(s[1 + 2 * j], s[2 + 2 * j]) for j in range(len(s) // 2)]
+        poly_boxes.append((p, bbox_of(p)))
     c, r, (hw, hh) = SCREEN_PX / 2, SCREEN_PX / 2 - 4, LABEL_HALF_PX
 
     def spot(side, y):
@@ -285,9 +350,22 @@ def place_labels(shapes):
         if dy >= r:
             return None
         x = c + side * (math.sqrt(r * r - dy * dy) - hw)
-        covered = sum(1 for sx in range(int(x - hw), int(x + hw) + 1, 3)
-                      for sy in range(int(y - hh), int(y + hh) + 1, 3)
-                      if any(inside((sx, sy), p) for p in polys))
+        x0, x1 = int(x - hw), int(x + hw)
+        y0, y1 = int(y - hh), int(y + hh)
+        active = [
+            (p, bx0, by0, bx1, by1)
+            for p, (bx0, by0, bx1, by1) in poly_boxes
+            if bx1 >= x0 and bx0 <= x1 and by1 >= y0 and by0 <= y1
+        ]
+        if not active:
+            return round(x), 0
+        covered = 0
+        for sx in range(x0, x1 + 1, 3):
+            for sy in range(y0, y1 + 1, 3):
+                for p, bx0, by0, bx1, by1 in active:
+                    if bx0 <= sx <= bx1 and by0 <= sy <= by1 and inside((sx, sy), p):
+                        covered += 1
+                        break
         return round(x), covered
 
     ys = range(60, 201, 6)
@@ -418,11 +496,23 @@ def buffer_line(line, half, back=0.0, ahead=0.0):
     return left + cap(pts[-1], d1, 1) + right[::-1] + cap(pts[0], d0, -1)
 
 
-def ring_dist(ring, samples):
-    """0 if any sample point lies inside the ring, else the nearest gap."""
-    if any(inside(s, ring) for s in samples):
-        return 0.0
-    return min(edge_dist(s, ring) for s in samples)
+def ring_dist(ring, samples, rbox=None, limit=math.inf):
+    """0 if any sample point lies inside the ring, else the nearest gap (or > limit if farther)."""
+    if rbox is None:
+        rbox = bbox_of(ring)
+    bx0, by0, bx1, by1 = rbox
+    best = math.inf
+    cap = limit
+    for s in samples:
+        sx, sy = s[0], s[1]
+        if bx0 <= sx <= bx1 and by0 <= sy <= by1 and inside(s, ring):
+            return 0.0
+        lim = best if best < cap else cap
+        if point_bbox_dist_sq(sx, sy, rbox) <= lim * lim:
+            d = edge_dist(s, ring)
+            if d < best:
+                best = d
+    return best
 
 
 def hole_maps(played, kinds, ll6):
@@ -443,34 +533,73 @@ def hole_maps(played, kinds, ll6):
             samples.append(sub_line(line, s, s)[0])
             s += 5.0
         samples.append(line[-1])
-        info.append({"rec": rec, "line": line, "green": green, "len": total, "samples": samples,
-                     "tee_samples": samples[:max(2, int(len(samples) * 0.45))]})
+        tee_samples = samples[:max(2, int(len(samples) * 0.45))]
+        g_boxes = [bbox_of(gr) for gr in green["rings"]]
+        g_union = (
+            min(b[0] for b in g_boxes), min(b[1] for b in g_boxes),
+            max(b[2] for b in g_boxes), max(b[3] for b in g_boxes),
+        )
+        info.append({
+            "rec": rec, "line": line, "green": green, "len": total,
+            "samples": samples, "sbox": bbox_of(samples),
+            "tee_samples": tee_samples, "tbox": bbox_of(tee_samples),
+            "gboxes": g_boxes, "gunion": g_union,
+        })
 
-    def near(ring, h):
-        d = ring_dist(ring, h["samples"])
-        return min(d, min(gap(p, h["green"]["rings"]) for p in ring))
+    def near(ring, rbox, h, best):
+        d = math.inf
+        cap = best
+        if bbox_dist_sq(rbox, h["sbox"]) <= cap * cap:
+            d = ring_dist(ring, h["samples"], rbox, cap)
+            if d < cap:
+                cap = d
+        if d > 0.0 and bbox_dist_sq(rbox, h["gunion"]) <= cap * cap:
+            grings, gboxes = h["green"]["rings"], h["gboxes"]
+            for p in ring:
+                if point_bbox_dist_sq(p[0], p[1], h["gunion"]) <= cap * cap:
+                    gd = gap(p, grings, gboxes)
+                    if gd < d:
+                        d = gd
+                        if d < cap:
+                            cap = d
+                        if d == 0.0:
+                            return 0.0
+        return d
 
-    def owner(ring, measure, limit):
-        scored = [(measure(ring, h), i) for i, h in enumerate(info)]
-        d, i = min(scored)
-        return i if d <= limit else None
+    def owner(ring, rbox, box_key, measure, limit):
+        best_d = math.inf
+        best_i = None
+        for i, h in enumerate(info):
+            cap = best_d if best_d < limit else limit
+            if box_key is not None and bbox_dist_sq(rbox, h[box_key]) > cap * cap:
+                continue
+            d = measure(ring, rbox, h, cap)
+            if d < best_d:
+                best_d = d
+                best_i = i
+        return best_i if best_d <= limit else None
 
     assigned = defaultdict(list)
     for ring in kinds[FAIRWAY]:
-        i = owner(ring, lambda r, h: ring_dist(r, h["samples"]), FAIRWAY_NEAR_M)
+        rbox = bbox_of(ring)
+        i = owner(ring, rbox, "sbox", lambda r, rb, h, lim: ring_dist(r, h["samples"], rb, lim), FAIRWAY_NEAR_M)
         if i is not None:
             assigned[i].append((FAIRWAY, ring))
     for ring in kinds[BUNKER]:
-        i = owner(ring, near, BUNKER_NEAR_M)
+        rbox = bbox_of(ring)
+        i = owner(ring, rbox, None, near, BUNKER_NEAR_M)
         if i is not None:
             assigned[i].append((BUNKER, ring))
     for ring in kinds[TEE]:
-        i = owner(ring, lambda r, h: ring_dist(r, h["tee_samples"]), TEE_NEAR_M)
+        rbox = bbox_of(ring)
+        i = owner(ring, rbox, "tbox", lambda r, rb, h, lim: ring_dist(r, h["tee_samples"], rb, lim), TEE_NEAR_M)
         if i is not None:
             assigned[i].append((TEE, ring))
+    w_lim2 = WATER_NEAR_M * WATER_NEAR_M
     for ring in kinds[WATER]:
+        rbox = bbox_of(ring)
         for i, h in enumerate(info):
-            if ring_dist(ring, h["samples"]) <= WATER_NEAR_M:
+            if bbox_dist_sq(rbox, h["sbox"]) <= w_lim2 and ring_dist(ring, h["samples"], rbox, WATER_NEAR_M) <= WATER_NEAR_M:
                 assigned[i].append((WATER, ring))
 
     for i, h in enumerate(info):
