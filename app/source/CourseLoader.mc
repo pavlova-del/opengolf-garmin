@@ -66,7 +66,7 @@ class CourseLoader {
             reportProgress("Searching nearby...");
             Communications.makeWebRequest(
                 api + "/v1/nearby",
-                {"lat" => latDeg.format("%.5f"), "lon" => lonDeg.format("%.5f"), "radius" => "30000"},
+                {"lat" => latDeg.format("%.5f"), "lon" => lonDeg.format("%.5f"), "radius" => "50000"},
                 jsonGetOptions(),
                 method(:onApiNearby)
             );
@@ -252,8 +252,8 @@ class CourseLoader {
         var latStr = _latDeg.format("%.5f");
         var lonStr = _lonDeg.format("%.5f");
         var q = "[out:json][timeout:15];"
-            + "(way[\"leisure\"=\"golf_course\"](around:30000," + latStr + "," + lonStr + ");"
-            + "relation[\"leisure\"=\"golf_course\"](around:30000," + latStr + "," + lonStr + "););"
+            + "(way[\"leisure\"=\"golf_course\"](around:50000," + latStr + "," + lonStr + ");"
+            + "relation[\"leisure\"=\"golf_course\"](around:50000," + latStr + "," + lonStr + "););"
             + "out tags bb 25;";
         Communications.makeWebRequest(
             OVERPASS_MIRRORS[_mirrorIdx],

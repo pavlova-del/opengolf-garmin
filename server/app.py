@@ -296,8 +296,9 @@ class CourseService:
                 pass
             raise
 
-    def find_nearby(self, lat: float, lon: float, radius_m: int = 30000, diag: dict = None) -> dict:
-        radius_m = max(1000, min(50000, int(radius_m)))
+    def find_nearby(self, lat: float, lon: float, radius_m: int = 50000, diag: dict = None) -> dict:
+        # Always search at least 50 km so older watches passing radius=30000 also find rural courses.
+        radius_m = max(50000, min(100000, int(radius_m)))
         key = f"nearby:{lat:.2f}:{lon:.2f}:{radius_m // 1000}"
         cached = self.query_cache.get(key)
         if cached is not None:
@@ -845,7 +846,7 @@ def dispatch(
             lon = float(param("lon"))
             if not (-90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0):
                 return 400, {"error": "Invalid lat/lon range"}, 0
-            radius = int(param("radius", "30000"))
+            radius = int(param("radius", "50000"))
             return 200, service.find_nearby(lat, lon, radius, diag=diag), 300
 
         if path == "/v1/search":
