@@ -702,7 +702,7 @@ def build(course, feats):
             rings = [xy(r) for r in rings_ll(f) if len(r) >= 3]
             if rings:
                 biggest = max(rings, key=lambda r: abs(signed_area(r)))
-                out.append({"id": f["id"], "rings": rings, "mid": centroid(biggest)})
+                out.append({"id": f["id"], "ref": f["tags"].get("ref", ""), "rings": rings, "mid": centroid(biggest)})
         return out
 
     greens, tees = polys("green"), polys("tee")
@@ -717,22 +717,8 @@ def build(course, feats):
         best = min(((gap(p, g["rings"]), g) for g in greens), key=lambda x: x[0], default=None)
         return best if best and best[0] <= GREEN_MATCH_M else None
 
-    holes, report, unnumbered, flipped = [], [], 0, []
-    claims = defaultdict(list)
-    for h in (f for f in feats if f["type"] == "way" and f["tags"].get("golf") == "hole"):
-        t = h["tags"]
-        m = re.match(r"\d+", t.get("ref", ""))
-        if not m:
-            unnumbered += 1
-            continue
-        line = xy(rings_ll(h)[0])
-        if len(line) < 2:
-            continue
-        n = int(m.group())
-        par = int(t["par"]) if t.get("par", "").isdigit() else None
-        hcp = int(t["handicap"]) if t.get("handicap", "").isdigit() else None
+    def add_hole_line(n, par, hcp, line):
         length = sum(dist(a, c) for a, c in zip(line, line[1:]))
-
         # Some mappers draw holes green -> tee; the line must run tee -> green.
         match = nearest_green(line[-1])
         if not match:
@@ -762,6 +748,86 @@ def build(course, feats):
         holes.append(rec)
         report.append((n, par, hcp, round(length), match[0] if match else None,
                        (dist(f_pt, b_pt) if "f" in rec else None)))
+
+    holes, report, unnumbered, flipped = [], [], 0, []
+    claims = defaultdict(list)
+    unnumbered_ways = []
+    for h in (f for f in feats if f["type"] == "way" and f["tags"].get("golf") == "hole"):
+        t = h["tags"]
+        m = re.match(r"\d+", t.get("ref", ""))
+        line = xy(rings_ll(h)[0])
+        if len(line) < 2:
+            continue
+        par = int(t["par"]) if t.get("par", "").isdigit() else None
+        hcp = int(t["handicap"]) if t.get("handicap", "").isdigit() else None
+        if not m:
+            unnumbered += 1
+            unnumbered_ways.append((par, hcp, line))
+            continue
+        add_hole_line(int(m.group()), par, hcp, line)
+
+    # Fallback 1: course has golf=hole ways but mapper omitted ref numbers.
+    if not holes and unnumbered_ways:
+        for idx, (par, hcp, line) in enumerate(unnumbered_ways[:27], 1):
+            add_hole_line(idx, par, hcp, line)
+
+    # Fallback 2: course has golf=green polygons (and optional fairways/tees)
+    # mapped on OSM, without golf=hole centerline ways.
+    if not holes and greens:
+        fairway_polys = polys("fairway")
+        tee_clusters = []
+        for t in tees:
+            for cl in tee_clusters:
+                if any(dist(t["mid"], o["mid"]) < 45.0 for o in cl):
+                    cl.append(t)
+                    break
+            else:
+                tee_clusters.append([t])
+
+        def green_sort_key(g):
+            m = re.match(r"\d+", str(g.get("ref", "")))
+            return (0, int(m.group())) if m else (1, g["id"])
+
+        ordered_greens = sorted(greens, key=green_sort_key)[:27]
+        for idx, g in enumerate(ordered_greens, 1):
+            gm = g["mid"]
+            near_fw = min(
+                ((ring_dist(fw["rings"][0], g["rings"][0]), fw) for fw in fairway_polys),
+                key=lambda x: x[0],
+                default=(math.inf, None),
+            )
+            fw = near_fw[1] if near_fw[0] <= 60.0 else None
+            line = None
+            if fw is not None:
+                far_pt = max(fw["rings"][0], key=lambda p: dist(p, gm))
+                fw_mid = fw["mid"]
+                fw_d = dist(fw_mid, gm)
+                # Prefer a tee cluster near the far end of the fairway and behind it.
+                cand_t = min(
+                    (
+                        (min(dist(t["mid"], far_pt) for t in cl), cl)
+                        for cl in tee_clusters
+                        if max(dist(t["mid"], gm) for t in cl) > max(fw_d, 80.0)
+                    ),
+                    key=lambda x: x[0],
+                    default=(math.inf, None),
+                )
+                back_tee = max(cand_t[1], key=lambda t: dist(t["mid"], gm))["mid"] if cand_t[0] <= 120.0 else far_pt
+                if dist(back_tee, gm) >= 70.0:
+                    line = [back_tee, fw_mid, gm]
+            if line is None:
+                cand = [
+                    (min(dist(t["mid"], gm) for t in cl), cl)
+                    for cl in tee_clusters
+                ]
+                cand = [(d, cl) for d, cl in cand if 70.0 <= d <= 260.0]
+                if cand:
+                    cl = min(cand, key=lambda x: x[0])[1]
+                    back_tee = max(cl, key=lambda t: dist(t["mid"], gm))["mid"]
+                    line = [back_tee, gm]
+                else:
+                    line = [(gm[0], gm[1] - 150.0), gm]
+            add_hole_line(idx, None, None, line)
 
     hole_maps(played, kinds, ll6)
     holes.sort(key=lambda r: r["n"])

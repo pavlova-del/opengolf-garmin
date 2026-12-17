@@ -40,7 +40,7 @@ if ROOT_DIR not in sys.path:
 
 import extract_course  # noqa: E402
 
-SERVICE_VERSION = "3.0.1"
+SERVICE_VERSION = "3.0.2"
 OSM_ID_RE = re.compile(r"^(way|relation)/(\d{1,12})$")
 NOMINATIM_URL = "https://nominatim.openstreetmap.org/search"
 OVERPASS_MIRRORS = [
@@ -246,6 +246,34 @@ class CourseService:
         self.query_cache.set(key, result, QUERY_TTL_S)
         return result
 
+    @staticmethod
+    def _search_candidates(query: str) -> list:
+        """Build ordered Nominatim query strings from most specific to relaxed."""
+        q = re.sub(r"\s+", " ", query.strip())[:100]
+        cands = []
+
+        def add(s: str):
+            s = re.sub(r"\s+", " ", s).strip(" ,")
+            if len(s) >= 2 and s.lower() not in (c.lower() for c in cands):
+                cands.append(s)
+
+        # Don't duplicate "golf" if the user already included it (Nominatim rejects "Golf Course golf").
+        has_golf = bool(re.search(r"\bgolf\b", q, re.I))
+        add(q if has_golf else f"{q} golf")
+
+        # Strip trailing comma/street numbers (e.g. "TimberCreek Golf Club, 9650") and split CamelCase.
+        base = re.sub(r"\s*,.*$", "", q).strip()
+        spaced = re.sub(r"([a-z])([A-Z])", r"\1 \2", base)
+        if spaced != q:
+            add(spaced if re.search(r"\bgolf\b", spaced, re.I) else f"{spaced} golf")
+
+        # Relax common suffix words ("municipal", "country club", etc.) as a last resort.
+        relaxed = re.sub(r"\b(municipal|country|club|course|links|resort|public|gc|cc)\b", " ", spaced, flags=re.I)
+        relaxed = re.sub(r"\s+", " ", relaxed).strip()
+        if len(relaxed) >= 3:
+            add(relaxed if re.search(r"\bgolf\b", relaxed, re.I) else f"{relaxed} golf")
+        return cands
+
     def search_courses(self, query: str) -> dict:
         q = query.strip()[:100]
         key = f"search:{q.lower()}"
@@ -253,14 +281,18 @@ class CourseService:
         if cached is not None:
             return cached
 
-        r = requests.get(
-            NOMINATIM_URL,
-            params={"q": f"{q} golf", "format": "geojson", "limit": "12"},
-            headers={"User-Agent": USER_AGENT, "Accept": "application/json"},
-            timeout=15,
-        )
-        r.raise_for_status()
-        feats = r.json().get("features", [])
+        feats = []
+        for cand in self._search_candidates(q):
+            r = requests.get(
+                NOMINATIM_URL,
+                params={"q": cand, "format": "geojson", "limit": "12"},
+                headers={"User-Agent": USER_AGENT, "Accept": "application/json"},
+                timeout=15,
+            )
+            r.raise_for_status()
+            feats = r.json().get("features", [])
+            if feats:
+                break
         golf_items, other_items, seen = [], [], set()
         for f in feats:
             props = f.get("properties") or {}

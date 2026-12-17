@@ -74,6 +74,63 @@ class CourseServerTests(unittest.TestCase):
         self.assertIn("status=404", err_line)
         self.assertIn("err='Not found'", err_line)
 
+    def test_search_candidates_avoid_duplicate_golf_and_clean_addresses(self):
+        c1 = CourseService._search_candidates("Holly Hills Municipal Golf Course")
+        self.assertEqual(c1[0], "Holly Hills Municipal Golf Course")
+        self.assertFalse(any(c.lower().endswith("golf course golf") for c in c1))
+
+        c2 = CourseService._search_candidates("TimberCreek Golf Club, 9650")
+        self.assertEqual(c2[0], "TimberCreek Golf Club, 9650")
+        self.assertIn("Timber Creek Golf Club", c2)
+
+        c3 = CourseService._search_candidates("Pebble Beach")
+        self.assertEqual(c3[0], "Pebble Beach golf")
+
+    def test_synthesize_holes_from_greens_without_hole_ways(self):
+        # Courses mapped with greens/fairways/tees but no golf=hole ways should still build valid holes + maps.
+        fake_course = {
+            "type": "relation",
+            "id": 999999,
+            "tags": {"name": "Green Only Links"},
+            "bounds": {"minlat": 30.660, "minlon": -87.870, "maxlat": 30.670, "maxlon": -87.860},
+        }
+        feats = [
+            {
+                "type": "way", "id": 1, "tags": {"golf": "tee"},
+                "geometry": [
+                    {"lat": 30.6610, "lon": -87.8650}, {"lat": 30.6610, "lon": -87.8649},
+                    {"lat": 30.6611, "lon": -87.8649}, {"lat": 30.6611, "lon": -87.8650},
+                    {"lat": 30.6610, "lon": -87.8650},
+                ],
+            },
+            {
+                "type": "way", "id": 2, "tags": {"golf": "fairway"},
+                "geometry": [
+                    {"lat": 30.6615, "lon": -87.8652}, {"lat": 30.6615, "lon": -87.8647},
+                    {"lat": 30.6640, "lon": -87.8647}, {"lat": 30.6640, "lon": -87.8652},
+                    {"lat": 30.6615, "lon": -87.8652},
+                ],
+            },
+            {
+                "type": "way", "id": 3, "tags": {"golf": "green"},
+                "geometry": [
+                    {"lat": 30.6641, "lon": -87.8651}, {"lat": 30.6641, "lon": -87.8648},
+                    {"lat": 30.6643, "lon": -87.8648}, {"lat": 30.6643, "lon": -87.8651},
+                    {"lat": 30.6641, "lon": -87.8651},
+                ],
+            },
+        ]
+        bundle = CourseService.build_bundle("relation/999999", fake_course, feats)
+        self.assertEqual(len(bundle["course"]["holes"]), 1)
+        h = bundle["course"]["holes"][0]
+        self.assertEqual(h["n"], 1)
+        self.assertIn("f", h)
+        self.assertIn("m", h)
+        self.assertIn("b", h)
+        self.assertGreater(h["len"], 250)
+        self.assertTrue(bundle["course"]["hasMaps"])
+        self.assertIn("1", bundle["maps"])
+
     def test_build_bundle_and_http_endpoints_from_real_osm_fixture(self):
         if not os.path.exists(BURNS_RAW):
             self.skipTest("burns_raw.json fixture not present")
