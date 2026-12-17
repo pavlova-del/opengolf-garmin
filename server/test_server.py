@@ -10,7 +10,15 @@ from unittest import mock
 
 import requests
 
-from server.app import CourseService, RateLimiter, dispatch, format_request_log, make_handler
+from server.app import (
+    CourseService,
+    RateLimiter,
+    StatsCollector,
+    classify_client,
+    dispatch,
+    format_request_log,
+    make_handler,
+)
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BURNS_RAW = os.path.join(ROOT, "burns_raw.json")
@@ -52,10 +60,13 @@ class CourseServerTests(unittest.TestCase):
             "/v1/nearby",
             {"lat": ["-35.22123"], "lon": ["149.00123"]},
             200,
-            {"courses": [{"id": "way/1"}, {"id": "way/2"}]},
+            {"courses": [{"id": "way/1", "name": "Belconnen Golf Course"}, {"id": "way/2"}]},
             125,
+            diag={"cache": "miss", "src": "nominatim", "top": "Belconnen Golf Course"},
+            client_family="garmin_ios",
         )
-        self.assertIn("GET /v1/nearby status=200 ms=125 results=2", nearby_line)
+        self.assertIn("GET /v1/nearby status=200 ms=125 cache=miss ua=garmin_ios src=nominatim results=2", nearby_line)
+        self.assertIn("top='Belconnen Golf Course'", nearby_line)
         self.assertNotIn("-35.22", nearby_line)
         self.assertNotIn("149.00", nearby_line)
 
@@ -65,14 +76,53 @@ class CourseServerTests(unittest.TestCase):
             200,
             {"name": "Belconnen Golf Course", "holes": [{}] * 18, "hasMaps": True},
             410,
+            diag={
+                "cache": "miss",
+                "hole_src": "numbered",
+                "maps_count": 18,
+                "lookup_ms": 110,
+                "fetch_ms": 220,
+                "fetch_src": "osm_api",
+                "build_ms": 80,
+                "tag_summary": "h=18,g=18,t=30,f=14,b=20,w=2",
+            },
         )
         self.assertIn("id=relation/4180856", course_line)
         self.assertIn("name='Belconnen Golf Course'", course_line)
-        self.assertIn("holes=18 maps=True", course_line)
+        self.assertIn("holes=18 maps=18/18 hole_src=numbered", course_line)
+        self.assertIn("timing=lookup=110ms+fetch=220ms/osm_api+build=80ms", course_line)
+        self.assertIn("tags(h=18,g=18,t=30,f=14,b=20,w=2)", course_line)
 
         err_line = format_request_log("/v1/course", {"id": ["way/999"]}, 404, {"error": "Not found"}, 88)
         self.assertIn("status=404", err_line)
         self.assertIn("err='Not found'", err_line)
+
+    def test_stats_collector_and_endpoint(self):
+        stats = StatsCollector()
+        stats.record(
+            "/v1/course", 200, 320, classify_client("GarminConnect/4.77 CFNetwork/1496 Darwin/23.5"),
+            {"cache": "miss", "hole_src": "synthesized", "maps_count": 18, "id": "relation/2624314"},
+            {"id": "relation/2624314", "name": "Timber Creek Golf Club", "holes": [{}] * 18},
+        )
+        stats.record(
+            "/v1/course", 404, 150, classify_client("okhttp/4.12.0"),
+            {"cache": "miss", "hole_src": "none", "id": "way/295902655", "course_name": "Timber Creek Golf",
+             "feats": 4, "tag_summary": "h=0,g=0,t=2,f=1,b=0,w=1"},
+            {"error": "No mapped golf holes found for this course on OpenStreetMap"},
+        )
+        stats.record("/v1/search", 200, 110, "garmin_ios", {"cache": "miss"}, {"courses": []})
+
+        status, snap, _ = dispatch(self.service, self.limiter, "/v1/stats", {}, "127.0.0.1", stats=stats)
+        self.assertEqual(status, 200)
+        self.assertEqual(snap["endpoints"]["/v1/course"]["count"], 2)
+        self.assertEqual(snap["endpoints"]["/v1/course"]["errors"], 1)
+        self.assertEqual(snap["hole_sources"]["synthesized"], 1)
+        self.assertEqual(snap["hole_sources"]["none"], 1)
+        self.assertEqual(snap["clients"]["garmin_ios"], 2)
+        self.assertEqual(snap["clients"]["android"], 1)
+        self.assertEqual(snap["zero_result_searches"], 1)
+        self.assertEqual(snap["top_courses"][0]["id"], "relation/2624314")
+        self.assertEqual(snap["recent_issues"][0]["tags"], "h=0,g=0,t=2,f=1,b=0,w=1")
 
     def test_search_candidates_avoid_duplicate_golf_and_clean_addresses(self):
         c1 = CourseService._search_candidates("Holly Hills Municipal Golf Course")

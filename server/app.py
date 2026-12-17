@@ -40,7 +40,7 @@ if ROOT_DIR not in sys.path:
 
 import extract_course  # noqa: E402
 
-SERVICE_VERSION = "3.0.2"
+SERVICE_VERSION = "3.1.0"
 OSM_ID_RE = re.compile(r"^(way|relation)/(\d{1,12})$")
 NOMINATIM_URL = "https://nominatim.openstreetmap.org/search"
 OVERPASS_MIRRORS = [
@@ -54,6 +54,132 @@ CACHE_DIR = os.environ.get("OPENGOLF_CACHE_DIR", os.path.join(os.path.dirname(os
 COURSE_TTL_S = int(os.environ.get("OPENGOLF_COURSE_TTL_S", str(7 * 86400)))
 QUERY_TTL_S = int(os.environ.get("OPENGOLF_QUERY_TTL_S", "600"))
 RATE_LIMIT_PER_MIN = int(os.environ.get("OPENGOLF_RATE_LIMIT", "120"))
+STATS_TOKEN = os.environ.get("OPENGOLF_STATS_TOKEN", "").strip()
+
+
+def classify_client(user_agent: str) -> str:
+    """Map raw User-Agent to a coarse, privacy-safe client family."""
+    ua = (user_agent or "").lower()
+    if not ua:
+        return "unknown"
+    if "garmin" in ua or "connectiq" in ua or "gcm" in ua:
+        if "iphone" in ua or "ios" in ua or "cfnetwork" in ua or "darwin" in ua:
+            return "garmin_ios"
+        if "android" in ua or "okhttp" in ua or "dalvik" in ua:
+            return "garmin_android"
+        return "garmin"
+    if "cfnetwork" in ua or "darwin" in ua or "iphone" in ua:
+        return "ios"
+    if "android" in ua or "okhttp" in ua or "dalvik" in ua:
+        return "android"
+    if "curl" in ua or "python" in ua or "httpie" in ua:
+        return "script"
+    if "mozilla" in ua or "safari" in ua or "chrome" in ua:
+        return "browser"
+    return "other"
+
+
+class StatsCollector:
+    """Thread-safe in-memory operational telemetry (zero IPs, GPS, or user IDs)."""
+
+    def __init__(self, max_courses: int = 200, max_issues: int = 25):
+        self._lock = threading.Lock()
+        self._started = time.time()
+        self._max_courses = max_courses
+        self._endpoints = {}
+        self._clients = defaultdict(int)
+        self._hole_sources = defaultdict(int)
+        self._courses = {}
+        self._issues = deque(maxlen=max_issues)
+        self._zero_result_searches = 0
+
+    def record(self, path: str, status: int, elapsed_ms: int, client_family: str, diag: dict, payload: dict):
+        if path in ("/", "/health", "/v1/stats"):
+            return
+        with self._lock:
+            ep = self._endpoints.setdefault(path, {
+                "count": 0, "errors": 0, "cache_hits": 0,
+                "total_ms": 0, "max_ms": 0, "statuses": defaultdict(int),
+            })
+            ep["count"] += 1
+            ep["total_ms"] += elapsed_ms
+            if elapsed_ms > ep["max_ms"]:
+                ep["max_ms"] = elapsed_ms
+            if status >= 400:
+                ep["errors"] += 1
+            if diag.get("cache") == "hit":
+                ep["cache_hits"] += 1
+            ep["statuses"][str(status)] += 1
+            self._clients[client_family] += 1
+
+            if path == "/v1/search" and status == 200:
+                courses = payload.get("courses")
+                if isinstance(courses, list) and len(courses) == 0:
+                    self._zero_result_searches += 1
+
+            if path == "/v1/course":
+                hsrc = diag.get("hole_src")
+                if hsrc:
+                    self._hole_sources[hsrc] += 1
+                if status == 200:
+                    cid = str(payload.get("id") or diag.get("id") or "")
+                    if cid:
+                        entry = self._courses.get(cid)
+                        if entry is None:
+                            if len(self._courses) >= self._max_courses:
+                                oldest = min(self._courses, key=lambda k: self._courses[k]["loads"])
+                                self._courses.pop(oldest, None)
+                            entry = {
+                                "id": cid,
+                                "name": str(payload.get("name") or "")[:48],
+                                "holes": len(payload.get("holes") or []),
+                                "maps": int(diag.get("maps_count", 0)),
+                                "hole_src": hsrc or "unknown",
+                                "loads": 0,
+                            }
+                            self._courses[cid] = entry
+                        entry["loads"] += 1
+
+            if status >= 400:
+                self._issues.append({
+                    "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                    "path": path,
+                    "status": status,
+                    "ms": elapsed_ms,
+                    "id": diag.get("id"),
+                    "name": diag.get("course_name"),
+                    "feats": diag.get("feats"),
+                    "tags": diag.get("tag_summary"),
+                    "err": (payload.get("error") if isinstance(payload, dict) else None),
+                })
+
+    def snapshot(self) -> dict:
+        with self._lock:
+            endpoints_out = {}
+            for p, ep in self._endpoints.items():
+                cnt = ep["count"]
+                endpoints_out[p] = {
+                    "count": cnt,
+                    "errors": ep["errors"],
+                    "cache_hits": ep["cache_hits"],
+                    "cache_hit_pct": round(100.0 * ep["cache_hits"] / cnt, 1) if cnt else 0.0,
+                    "avg_ms": round(ep["total_ms"] / cnt) if cnt else 0,
+                    "max_ms": ep["max_ms"],
+                    "statuses": dict(ep["statuses"]),
+                }
+            top_courses = sorted(self._courses.values(), key=lambda c: c["loads"], reverse=True)[:30]
+            return {
+                "service": "opengolf-api",
+                "version": SERVICE_VERSION,
+                "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(self._started)),
+                "uptime_s": int(time.time() - self._started),
+                "endpoints": endpoints_out,
+                "clients": dict(self._clients),
+                "hole_sources": dict(self._hole_sources),
+                "zero_result_searches": self._zero_result_searches,
+                "top_courses": top_courses,
+                "recent_issues": list(self._issues),
+            }
 
 
 def overpass_fast(query: str, timeout_s: int = 18) -> list:
@@ -160,13 +286,19 @@ class CourseService:
                 pass
             raise
 
-    def find_nearby(self, lat: float, lon: float, radius_m: int = 30000) -> dict:
+    def find_nearby(self, lat: float, lon: float, radius_m: int = 30000, diag: dict = None) -> dict:
         radius_m = max(1000, min(50000, int(radius_m)))
         key = f"nearby:{lat:.2f}:{lon:.2f}:{radius_m // 1000}"
         cached = self.query_cache.get(key)
         if cached is not None:
+            if diag is not None:
+                diag["cache"] = "hit"
+                if cached.get("courses"):
+                    diag["top"] = cached["courses"][0].get("name", "")
             return cached
 
+        if diag is not None:
+            diag["cache"] = "miss"
         courses = []
         seen = set()
         r_km = radius_m / 1000.0
@@ -209,6 +341,8 @@ class CourseService:
                         "dist": dist_m,
                         "bbox": [s0, w0, n0, e0],
                     })
+            if courses and diag is not None:
+                diag["src"] = "nominatim"
         except (requests.RequestException, ValueError):
             pass
 
@@ -221,6 +355,8 @@ class CourseService:
                 f"out tags bb 25;"
             )
             elements = overpass_fast(q, timeout_s=8)
+            if diag is not None:
+                diag["src"] = "overpass"
             for el in elements:
                 osm_id = f"{el.get('type')}/{el.get('id')}"
                 if osm_id in seen or not OSM_ID_RE.match(osm_id):
@@ -242,6 +378,8 @@ class CourseService:
                     })
 
         courses.sort(key=lambda c: c["dist"])
+        if courses and diag is not None:
+            diag["top"] = courses[0]["name"]
         result = {"courses": courses[:20], "src": "OpenStreetMap contributors (ODbL)"}
         self.query_cache.set(key, result, QUERY_TTL_S)
         return result
@@ -274,14 +412,19 @@ class CourseService:
             add(relaxed if re.search(r"\bgolf\b", relaxed, re.I) else f"{relaxed} golf")
         return cands
 
-    def search_courses(self, query: str) -> dict:
+    def search_courses(self, query: str, diag: dict = None) -> dict:
         q = query.strip()[:100]
         key = f"search:{q.lower()}"
         cached = self.query_cache.get(key)
         if cached is not None:
+            if diag is not None:
+                diag["cache"] = "hit"
             return cached
 
+        if diag is not None:
+            diag["cache"] = "miss"
         feats = []
+        matched_q = ""
         for cand in self._search_candidates(q):
             r = requests.get(
                 NOMINATIM_URL,
@@ -292,6 +435,7 @@ class CourseService:
             r.raise_for_status()
             feats = r.json().get("features", [])
             if feats:
+                matched_q = cand
                 break
         golf_items, other_items, seen = [], [], set()
         for f in feats:
@@ -319,17 +463,26 @@ class CourseService:
                 golf_items.append(item)
             else:
                 other_items.append(item)
+        if diag is not None:
+            if matched_q and matched_q.lower() != q.lower():
+                diag["matched_q"] = matched_q
+            diag["golf_hits"] = len(golf_items)
         result = {"courses": (golf_items or other_items)[:15], "src": "OpenStreetMap contributors (ODbL)"}
         self.query_cache.set(key, result, QUERY_TTL_S * 6)
         return result
 
-    def get_course_bundle(self, osm_id: str) -> dict:
+    def get_course_bundle(self, osm_id: str, diag: dict = None) -> dict:
         m = OSM_ID_RE.match(osm_id)
         if not m:
             raise ValueError("Invalid OSM course ID (expected way/<id> or relation/<id>)")
+        if diag is not None:
+            diag["id"] = osm_id
 
         cached = self._read_disk_cache(osm_id)
         if cached is not None:
+            if diag is not None:
+                diag["cache"] = "hit"
+                self._apply_bundle_diag(cached, diag)
             return cached
 
         with self._locks_guard:
@@ -338,14 +491,36 @@ class CourseService:
         with lock:
             cached = self._read_disk_cache(osm_id)
             if cached is not None:
+                if diag is not None:
+                    diag["cache"] = "hit"
+                    self._apply_bundle_diag(cached, diag)
                 return cached
-            course, feats = self._fetch_osm_course(m.group(1), m.group(2))
-            bundle = self.build_bundle(osm_id, course, feats)
+            if diag is not None:
+                diag["cache"] = "miss"
+            course, feats = self._fetch_osm_course(m.group(1), m.group(2), diag=diag)
+            t_b0 = time.monotonic()
+            bundle = self.build_bundle(osm_id, course, feats, diag=diag)
+            if diag is not None:
+                diag["build_ms"] = int((time.monotonic() - t_b0) * 1000)
+                self._apply_bundle_diag(bundle, diag)
             self._write_disk_cache(osm_id, bundle)
             return bundle
 
-    def _fetch_osm_course(self, osm_type: str, osm_num: str):
+    @staticmethod
+    def _apply_bundle_diag(bundle: dict, diag: dict):
+        meta = bundle.get("_meta") or {}
+        if meta.get("hole_src"):
+            diag["hole_src"] = meta["hole_src"]
+        if meta.get("tag_summary"):
+            diag["tag_summary"] = meta["tag_summary"]
+        diag["maps_count"] = len(bundle.get("maps") or {})
+        course = bundle.get("course") or {}
+        if course.get("name"):
+            diag["course_name"] = course["name"]
+
+    def _fetch_osm_course(self, osm_type: str, osm_num: str, diag: dict = None):
         course = None
+        t0 = time.monotonic()
         # 1. Fast course bbox lookup via Nominatim (<1s, avoids slow Overpass relation bb scans).
         try:
             prefix = "R" if osm_type == "relation" else "W"
@@ -366,6 +541,8 @@ class CourseService:
                     "tags": {"name": (f0.get("properties") or {}).get("name") or "Golf Course"},
                     "bounds": {"minlat": s0, "minlon": w0, "maxlat": n0, "maxlon": e0},
                 }
+                if diag is not None:
+                    diag["lookup_src"] = "nominatim"
         except (requests.RequestException, ValueError):
             pass
 
@@ -374,6 +551,13 @@ class CourseService:
             if not els or "bounds" not in els[0]:
                 raise LookupError("Golf course not found on OpenStreetMap")
             course = els[0]
+            if diag is not None:
+                diag["lookup_src"] = "overpass"
+
+        t1 = time.monotonic()
+        if diag is not None:
+            diag["lookup_ms"] = int((t1 - t0) * 1000)
+            diag["course_name"] = (course.get("tags", {}).get("name") or "").strip()[:48]
 
         s, w, n, e = extract_course.padded(course["bounds"])
         # 2. Fetch course golf features: try OSM main API first for normal-sized courses
@@ -388,6 +572,8 @@ class CourseService:
                     and x["bounds"]["maxlat"] >= s and x["bounds"]["minlat"] <= n
                     and x["bounds"]["maxlon"] >= w and x["bounds"]["minlon"] <= e
                 ]
+                if diag is not None:
+                    diag["fetch_src"] = "osm_api"
             except (requests.RequestException, ValueError):
                 feats = None
 
@@ -400,11 +586,37 @@ class CourseService:
                 f"out geom;",
                 timeout_s=12,
             )
+            if diag is not None:
+                diag["fetch_src"] = "overpass"
+
+        if diag is not None:
+            diag["fetch_ms"] = int((time.monotonic() - t1) * 1000)
+            diag["feats"] = len(feats)
         return course, feats
 
     @staticmethod
-    def build_bundle(osm_id: str, course: dict, feats: list) -> dict:
-        holes, _report, _counts, _unnumbered, _flipped, _shared = extract_course.build(course, feats)
+    def build_bundle(osm_id: str, course: dict, feats: list, diag: dict = None) -> dict:
+        holes, _report, counts, unnumbered, _flipped, _shared = extract_course.build(course, feats)
+        n_hole_ways = counts.get("hole", 0)
+        n_greens = counts.get("green", 0)
+        n_tees = counts.get("tee", 0)
+        n_fairways = counts.get("fairway", 0)
+        n_bunkers = counts.get("bunker", 0)
+        n_water = counts.get("water_hazard", 0) + counts.get("lateral_water_hazard", 0) + counts.get("water(natural)", 0)
+        tag_summary = f"h={n_hole_ways},g={n_greens},t={n_tees},f={n_fairways},b={n_bunkers},w={n_water}"
+        if not holes:
+            hole_src = "none"
+        elif n_hole_ways > 0 and unnumbered < n_hole_ways:
+            hole_src = "numbered"
+        elif n_hole_ways > 0:
+            hole_src = "unnumbered"
+        else:
+            hole_src = "synthesized"
+        if diag is not None:
+            diag["feats"] = len(feats)
+            diag["tag_summary"] = tag_summary
+            diag["hole_src"] = hole_src
+            diag["course_name"] = (course.get("tags", {}).get("name") or "Golf Course").strip()[:48]
         if not holes:
             raise LookupError("No mapped golf holes found for this course on OpenStreetMap")
 
@@ -442,6 +654,10 @@ class CourseService:
                 "holes": compact_holes,
             },
             "maps": maps,
+            "_meta": {
+                "hole_src": hole_src,
+                "tag_summary": tag_summary,
+            },
         }
 
 
@@ -454,23 +670,42 @@ def haversine_m(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
     return 2 * r * math.asin(min(1.0, math.sqrt(a)))
 
 
-def dispatch(service: CourseService, limiter: RateLimiter, path: str, query: dict, client_ip: str):
+def dispatch(
+    service: CourseService,
+    limiter: RateLimiter,
+    path: str,
+    query: dict,
+    client_ip: str,
+    diag: dict = None,
+    stats: StatsCollector = None,
+    auth_header: str = "",
+):
     """Route one HTTP request; returns (status_code, payload_dict, cache_seconds)."""
     if path == "/" or path == "/health":
         return 200, {
             "ok": True,
             "service": "opengolf-api",
             "version": SERVICE_VERSION,
-            "endpoints": ["/health", "/v1/nearby", "/v1/search", "/v1/course", "/v1/hole"],
+            "endpoints": ["/health", "/v1/nearby", "/v1/search", "/v1/course", "/v1/hole", "/v1/stats"],
             "attribution": "Data (c) OpenStreetMap contributors (ODbL)",
         }, 0
-
-    if not limiter.allow(client_ip):
-        return 429, {"error": "Rate limit exceeded"}, 0
 
     def param(name: str, default: str = "") -> str:
         vals = query.get(name)
         return vals[0] if vals else default
+
+    if path == "/v1/stats":
+        if STATS_TOKEN:
+            supplied = param("token")
+            if not supplied and auth_header.lower().startswith("bearer "):
+                supplied = auth_header[7:].strip()
+            if supplied != STATS_TOKEN:
+                return 403, {"error": "Forbidden"}, 0
+        collector = stats or _default_stats
+        return 200, collector.snapshot(), 0
+
+    if not limiter.allow(client_ip):
+        return 429, {"error": "Rate limit exceeded"}, 0
 
     try:
         if path == "/v1/nearby":
@@ -479,17 +714,17 @@ def dispatch(service: CourseService, limiter: RateLimiter, path: str, query: dic
             if not (-90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0):
                 return 400, {"error": "Invalid lat/lon range"}, 0
             radius = int(param("radius", "30000"))
-            return 200, service.find_nearby(lat, lon, radius), 300
+            return 200, service.find_nearby(lat, lon, radius, diag=diag), 300
 
         if path == "/v1/search":
             q = param("q").strip()
             if len(q) < 2:
                 return 400, {"error": "Query 'q' must be at least 2 characters"}, 0
-            return 200, service.search_courses(q), 600
+            return 200, service.search_courses(q, diag=diag), 600
 
         if path == "/v1/course":
             osm_id = param("id").strip()
-            bundle = service.get_course_bundle(osm_id)
+            bundle = service.get_course_bundle(osm_id, diag=diag)
             return 200, bundle["course"], 3600
 
         if path == "/v1/hole":
@@ -497,7 +732,7 @@ def dispatch(service: CourseService, limiter: RateLimiter, path: str, query: dic
             n_str = param("n").strip()
             if not n_str.isdigit():
                 return 400, {"error": "Invalid hole number 'n'"}, 0
-            bundle = service.get_course_bundle(osm_id)
+            bundle = service.get_course_bundle(osm_id, diag=diag)
             hole_map = bundle["maps"].get(n_str)
             if hole_map is None:
                 return 404, {"error": f"No map available for hole {n_str}"}, 0
@@ -509,41 +744,84 @@ def dispatch(service: CourseService, limiter: RateLimiter, path: str, query: dic
     except LookupError as ex:
         return 404, {"error": str(ex)}, 0
     except Exception as ex:
+        if diag is not None:
+            diag["err_detail"] = f"{ex.__class__.__name__}: {str(ex)[:90]}"
         return 502, {"error": f"Upstream data error: {ex.__class__.__name__}"}, 0
 
 
 _default_service = CourseService()
 _default_limiter = RateLimiter(RATE_LIMIT_PER_MIN)
+_default_stats = StatsCollector()
 
 
-def format_request_log(path: str, query: dict, status: int, payload: dict, elapsed_ms: int) -> str:
-    """Build a single-line, privacy-safe log message (no IPs or GPS coordinates)."""
+def format_request_log(
+    path: str,
+    query: dict,
+    status: int,
+    payload: dict,
+    elapsed_ms: int,
+    diag: dict = None,
+    client_family: str = "",
+) -> str:
+    """Build a single-line, privacy-safe operational log (no IPs or GPS coordinates)."""
+    diag = diag or {}
+
     def qval(name: str) -> str:
         vals = query.get(name)
         return (vals[0] if vals else "").replace("\n", " ").replace("\r", " ").strip()
 
     parts = [f"[opengolf-api] GET {path}", f"status={status}", f"ms={elapsed_ms}"]
+    if diag.get("cache"):
+        parts.append(f"cache={diag['cache']}")
+    if client_family:
+        parts.append(f"ua={client_family}")
+
     if path == "/v1/nearby":
+        if diag.get("src"):
+            parts.append(f"src={diag['src']}")
         if status == 200 and isinstance(payload.get("courses"), list):
             parts.append(f"results={len(payload['courses'])}")
+            top = diag.get("top") or (payload["courses"][0].get("name") if payload["courses"] else "")
+            if top:
+                parts.append(f"top={str(top)[:40]!r}")
     elif path == "/v1/search":
-        q = qval("q")[:40]
+        q = qval("q")[:48]
         if q:
             parts.append(f"q={q!r}")
+        if diag.get("matched_q"):
+            parts.append(f"matched={str(diag['matched_q'])[:48]!r}")
         if status == 200 and isinstance(payload.get("courses"), list):
             parts.append(f"results={len(payload['courses'])}")
+            if "golf_hits" in diag:
+                parts.append(f"golf={diag['golf_hits']}")
     elif path == "/v1/course":
         osm_id = qval("id")[:32]
         if osm_id:
             parts.append(f"id={osm_id}")
+        name = str((payload.get("name") if status == 200 else None) or diag.get("course_name") or "")[:48]
+        if name:
+            parts.append(f"name={name!r}")
         if status == 200:
-            name = str(payload.get("name") or "")[:48]
-            if name:
-                parts.append(f"name={name!r}")
             holes = payload.get("holes")
-            if isinstance(holes, list):
-                parts.append(f"holes={len(holes)}")
-            parts.append(f"maps={bool(payload.get('hasMaps'))}")
+            nh = len(holes) if isinstance(holes, list) else 0
+            nm = diag.get("maps_count")
+            parts.append(f"holes={nh}")
+            parts.append(f"maps={nm}/{nh}" if nm is not None else f"maps={bool(payload.get('hasMaps'))}")
+        if diag.get("hole_src"):
+            parts.append(f"hole_src={diag['hole_src']}")
+        if diag.get("cache") == "miss":
+            timing = []
+            if "lookup_ms" in diag:
+                timing.append(f"lookup={diag['lookup_ms']}ms")
+            if "fetch_ms" in diag:
+                src = f"/{diag['fetch_src']}" if diag.get("fetch_src") else ""
+                timing.append(f"fetch={diag['fetch_ms']}ms{src}")
+            if "build_ms" in diag:
+                timing.append(f"build={diag['build_ms']}ms")
+            if timing:
+                parts.append("timing=" + "+".join(timing))
+        if diag.get("tag_summary"):
+            parts.append(f"tags({diag['tag_summary']})")
     elif path == "/v1/hole":
         osm_id = qval("id")[:32]
         n = qval("n")[:8]
@@ -551,8 +829,11 @@ def format_request_log(path: str, query: dict, status: int, payload: dict, elaps
             parts.append(f"id={osm_id}")
         if n:
             parts.append(f"n={n}")
-    if status >= 400 and isinstance(payload, dict) and payload.get("error"):
-        parts.append(f"err={str(payload['error'])[:80]!r}")
+
+    if status >= 400:
+        err = diag.get("err_detail") or (payload.get("error") if isinstance(payload, dict) else "")
+        if err:
+            parts.append(f"err={str(err)[:100]!r}")
     return " ".join(parts)
 
 
@@ -561,13 +842,21 @@ def wsgi_app(environ, start_response):
     path = environ.get("PATH_INFO", "/")
     query = parse_qs(environ.get("QUERY_STRING", ""))
     client_ip = (environ.get("HTTP_X_FORWARDED_FOR") or environ.get("REMOTE_ADDR") or "unknown").split(",")[0].strip()
-    status, payload, max_age = dispatch(_default_service, _default_limiter, path, query, client_ip)
+    client_family = classify_client(environ.get("HTTP_USER_AGENT", ""))
+    auth_header = environ.get("HTTP_AUTHORIZATION", "")
+    diag = {}
+    status, payload, max_age = dispatch(
+        _default_service, _default_limiter, path, query, client_ip,
+        diag=diag, stats=_default_stats, auth_header=auth_header,
+    )
     body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
-    if path not in ("/", "/health") or status >= 400:
-        elapsed_ms = int((time.monotonic() - t0) * 1000)
-        print(format_request_log(path, query, status, payload, elapsed_ms), flush=True)
-    status_text = {200: "200 OK", 400: "400 Bad Request", 404: "404 Not Found",
-                   429: "429 Too Many Requests", 502: "502 Bad Gateway"}.get(status, f"{status} Error")
+    elapsed_ms = int((time.monotonic() - t0) * 1000)
+    _default_stats.record(path, status, elapsed_ms, client_family, diag, payload)
+    if path not in ("/", "/health", "/v1/stats") or status >= 400:
+        print(format_request_log(path, query, status, payload, elapsed_ms, diag=diag, client_family=client_family), flush=True)
+    status_text = {200: "200 OK", 400: "400 Bad Request", 403: "403 Forbidden",
+                   404: "404 Not Found", 429: "429 Too Many Requests",
+                   502: "502 Bad Gateway"}.get(status, f"{status} Error")
     headers = [
         ("Content-Type", "application/json; charset=utf-8"),
         ("Content-Length", str(len(body))),
