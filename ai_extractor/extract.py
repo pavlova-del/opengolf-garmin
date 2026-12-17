@@ -41,7 +41,7 @@ OUT_DIR = os.path.join(BASE_DIR, "out")
 # Physical area bounds (m^2) to filter noisy speckles and oversized false positives.
 AREA_BOUNDS_M2 = {
     1: (450.0, 90000.0),   # fairway
-    2: (140.0, 2200.0),    # green
+    2: (115.0, 2200.0),    # green
     3: (22.0, 950.0),      # tee
     4: (14.0, 2500.0),     # bunker
     5: (80.0, 200000.0),   # water
@@ -49,12 +49,15 @@ AREA_BOUNDS_M2 = {
 
 # Minimum class probability threshold for crisp contours
 PROB_THRESH = {
-    1: 0.40,  # fairway
-    2: 0.36,  # green
-    3: 0.48,  # tee
-    4: 0.42,  # bunker
-    5: 0.45,  # water
+    1: 0.26,  # fairway
+    2: 0.30,  # green
+    3: 0.38,  # tee
+    4: 0.36,  # bunker
+    5: 0.42,  # water
 }
+
+# Fairway polygons larger than this (m^2) are likely 2+ merged parallel fairways and get split.
+MAX_SINGLE_FAIRWAY_M2 = 18000.0
 
 
 def load_model(ckpt_path: str, device: torch.device) -> GolfUNet:
@@ -142,27 +145,82 @@ def rasterize_boundary_mask(geojson_geom: dict, img_res, buffer_px: int = 12):
     return mask > 0
 
 
+def split_merged_fairway_contour(cnt: np.ndarray, shape_hw: tuple, px_area: float) -> list:
+    """Split oversized merged parallel-fairway blobs via distance-transform peak watershed."""
+    x, y, bw, bh = cv2.boundingRect(cnt)
+    pad = 4
+    x0, y0 = max(0, x - pad), max(0, y - pad)
+    x1, y1 = min(shape_hw[1], x + bw + pad), min(shape_hw[0], y + bh + pad)
+    sub = np.zeros((y1 - y0, x1 - x0), dtype=np.uint8)
+    shifted = cnt - np.array([[[x0, y0]]], dtype=cnt.dtype)
+    cv2.drawContours(sub, [shifted], -1, 255, thickness=-1)
+
+    dist = cv2.distanceTransform(sub, cv2.DIST_L2, 5)
+    # Local distance maxima separated by >= 31 px (~18 m) act as fairway corridor seeds
+    dilated = cv2.dilate(dist, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (31, 31)))
+    peaks = ((dist == dilated) & (dist >= 8.0)).astype(np.uint8)
+    n_labels, markers = cv2.connectedComponents(peaks)
+    if n_labels <= 2:
+        return [cnt]
+
+    # Run watershed on inverted distance map
+    ws_img = cv2.cvtColor(np.clip(255.0 - dist * 6.0, 0, 255).astype(np.uint8), cv2.COLOR_GRAY2BGR)
+    markers = markers + 1
+    markers[sub == 0] = 1
+    markers[(sub > 0) & (peaks == 0)] = 0
+    cv2.watershed(ws_img, markers)
+
+    out = []
+    for lbl in range(2, n_labels + 1):
+        part = ((markers == lbl) & (sub > 0)).astype(np.uint8) * 255
+        sub_cnts, _ = cv2.findContours(part, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        for sc in sub_cnts:
+            if cv2.contourArea(sc) * px_area >= AREA_BOUNDS_M2[1][0]:
+                out.append(sc + np.array([[[x0, y0]]], dtype=sc.dtype))
+    return out or [cnt]
+
+
 def vectorize_to_osm_features(probs: np.ndarray, img_res, boundary_mask=None) -> tuple:
     """Convert class probabilities [C, H, W] into OSM-compatible feature dicts."""
     px_area = img_res.px_area_m2()
     if boundary_mask is not None:
         probs = probs.copy()
         probs[1:, ~boundary_mask] = 0.0
-    argmax = probs.argmax(axis=0)
     feats = []
     next_id = 900000000
     counts = {name: 0 for name in CLASS_NAMES[1:]}
-    clean_mask = np.zeros(argmax.shape, dtype=np.uint8)
+    clean_mask = np.zeros(probs.shape[1:], dtype=np.uint8)
+
+    # Suppress lower-priority turf where high-priority targets (green/bunker/water/tee) are confident
+    strong_green = probs[2] >= PROB_THRESH[2]
+    strong_bunker = probs[4] >= PROB_THRESH[4]
+    strong_water = probs[5] >= PROB_THRESH[5]
+    strong_tee = (probs[3] >= PROB_THRESH[3]) & (~strong_green) & (~strong_bunker)
+
+    class_masks = {
+        1: (probs[1] >= PROB_THRESH[1]) & (~strong_green) & (~strong_bunker) & (~strong_water) & (~strong_tee),
+        5: strong_water,
+        4: strong_bunker & (~strong_water),
+        3: strong_tee & (~strong_water),
+        2: strong_green & (~strong_water),
+    }
 
     for cls_id in (1, 5, 4, 3, 2):  # fairway, water, bunker, tee, green
         cls_name = CLASS_NAMES[cls_id]
-        binary = ((argmax == cls_id) & (probs[cls_id] >= PROB_THRESH[cls_id])).astype(np.uint8) * 255
-        k_sz = 3 if cls_id in (3, 4) else 5
+        binary = class_masks[cls_id].astype(np.uint8) * 255
+        k_sz = 3 if cls_id in (3, 4) else (7 if cls_id == 1 else 5)
         kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_sz, k_sz))
         binary = cv2.morphologyEx(binary, cv2.MORPH_OPEN, kernel)
         binary = cv2.morphologyEx(binary, cv2.MORPH_CLOSE, kernel)
 
-        contours, _ = cv2.findContours(binary, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        raw_contours, _ = cv2.findContours(binary, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        contours = []
+        for cnt in raw_contours:
+            if cls_id == 1 and cv2.contourArea(cnt) * px_area > MAX_SINGLE_FAIRWAY_M2:
+                contours.extend(split_merged_fairway_contour(cnt, probs.shape[1:], px_area))
+            else:
+                contours.append(cnt)
+
         min_a, max_a = AREA_BOUNDS_M2[cls_id]
         eps_px = 1.5 if cls_id in (2, 3, 4) else 2.5
 
@@ -262,6 +320,55 @@ def lookup_osm_course(osm_id: str) -> tuple:
     return name, (s0 - pad, w0 - pad, n0 + pad, e0 + pad), geom
 
 
+def extract_bundle_in_memory(
+    osm_id: str,
+    name: str,
+    bbox: tuple,
+    boundary_geom: dict,
+    model: GolfUNet,
+    device: torch.device,
+    gsd_m: float = 0.6,
+    tta: bool = True,
+) -> tuple:
+    """Reusable core extraction pipeline for both local CLI and Modal serverless GPU."""
+    router = ImageryRouter()
+    t0 = time.monotonic()
+    img_res = router.fetch(bbox, gsd_m=gsd_m, fetch_nir=False)
+    fetch_ms = int((time.monotonic() - t0) * 1000)
+
+    t1 = time.monotonic()
+    probs = predict_tiled(model, img_res.rgb, device, tile_size=512, stride=384, tta=tta)
+    infer_ms = int((time.monotonic() - t1) * 1000)
+
+    t2 = time.monotonic()
+    bmask = rasterize_boundary_mask(boundary_geom, img_res)
+    feats, clean_mask, counts = vectorize_to_osm_features(probs, img_res, boundary_mask=bmask)
+
+    s, w, n, e = bbox
+    osm_type, osm_num = osm_id.split("/") if "/" in osm_id else ("way", "1")
+    course_meta = {
+        "type": osm_type,
+        "id": int(osm_num) if osm_num.isdigit() else 1,
+        "tags": {"name": name or osm_id},
+        "bounds": {"minlat": s, "minlon": w, "maxlat": n, "maxlon": e},
+    }
+    bundle = CourseService.build_bundle(osm_id, course_meta, feats)
+    bundle["course"]["src"] = f"OpenGolf AI ({img_res.provider} {img_res.captured_at})"
+    bundle.setdefault("_meta", {})["hole_src"] = f"ai_{img_res.provider}"
+    build_ms = int((time.monotonic() - t2) * 1000)
+    stats = {
+        "provider": img_res.provider,
+        "item_id": img_res.item_id,
+        "captured_at": img_res.captured_at,
+        "shape": list(img_res.rgb.shape[:2]),
+        "fetch_ms": fetch_ms,
+        "infer_ms": infer_ms,
+        "build_ms": build_ms,
+        "counts": counts,
+    }
+    return bundle, img_res, clean_mask, stats
+
+
 def extract_course_from_satellite(osm_id: str, bbox=None, name: str = "", ckpt_path: str = DEFAULT_CKPT, gsd_m: float = 0.6):
     t_total = time.monotonic()
     boundary_geom = None
@@ -270,39 +377,22 @@ def extract_course_from_satellite(osm_id: str, bbox=None, name: str = "", ckpt_p
     elif not name:
         name = osm_id
 
-    print(f"[1/4] Fetching legal orthophoto for {name!r} ({osm_id})...")
-    router = ImageryRouter()
-    t0 = time.monotonic()
-    img_res = router.fetch(bbox, gsd_m=gsd_m, fetch_nir=False)
-    print(f"      provider={img_res.provider} item={img_res.item_id} size={img_res.rgb.shape[1]}x{img_res.rgb.shape[0]} ({int((time.monotonic()-t0)*1000)}ms)")
-
-    print(f"[2/4] Running GolfUNet tiled segmentation...")
+    print(f"[1/3] Loading GolfUNet & extracting {name!r} ({osm_id})...")
     device = select_device()
     model = load_model(ckpt_path, device)
-    t1 = time.monotonic()
-    probs = predict_tiled(model, img_res.rgb, device, tile_size=512, stride=384, tta=True)
-    print(f"      inference on {device}: {int((time.monotonic()-t1)*1000)}ms")
-
-    print(f"[3/4] Vectorizing features & building OpenGolf course bundle...")
-    t2 = time.monotonic()
-    bmask = rasterize_boundary_mask(boundary_geom, img_res)
-    feats, clean_mask, counts = vectorize_to_osm_features(probs, img_res, boundary_mask=bmask)
-    print(f"      detected: {counts}")
-
-    s, w, n, e = bbox
-    osm_type, osm_num = osm_id.split("/") if "/" in osm_id else ("way", "1")
-    course_meta = {
-        "type": osm_type,
-        "id": int(osm_num) if osm_num.isdigit() else 1,
-        "tags": {"name": name},
-        "bounds": {"minlat": s, "minlon": w, "maxlat": n, "maxlon": e},
-    }
-    bundle = CourseService.build_bundle(osm_id, course_meta, feats)
-    bundle["course"]["src"] = f"OpenGolf AI ({img_res.provider} {img_res.captured_at})"
-    print(
-        f"      OpenGolf bundle built in {int((time.monotonic()-t2)*1000)}ms: "
-        f"{len(bundle['course']['holes'])} holes, {len(bundle['maps'])} vector hole maps"
+    bundle, img_res, clean_mask, st = extract_bundle_in_memory(
+        osm_id=osm_id,
+        name=name,
+        bbox=bbox,
+        boundary_geom=boundary_geom,
+        model=model,
+        device=device,
+        gsd_m=gsd_m,
+        tta=True,
     )
+    print(f"[2/3] provider={st['provider']} size={st['shape'][1]}x{st['shape'][0]} fetch={st['fetch_ms']}ms infer={st['infer_ms']}ms build={st['build_ms']}ms")
+    print(f"      detected: {st['counts']}")
+    print(f"      OpenGolf bundle: {len(bundle['course']['holes'])} holes, {len(bundle['maps'])} vector hole maps")
 
     os.makedirs(OUT_DIR, exist_ok=True)
     slug = osm_id.replace("/", "_")
@@ -311,7 +401,7 @@ def extract_course_from_satellite(osm_id: str, bbox=None, name: str = "", ckpt_p
     with open(json_path, "w") as fh:
         json.dump(bundle, fh, separators=(",", ":"))
     render_qa_overlay(img_res, clean_mask, bundle, qa_path)
-    print(f"[4/4] Saved OpenGolf JSON -> {json_path}")
+    print(f"[3/3] Saved OpenGolf JSON -> {json_path}")
     print(f"      Saved QA overlay    -> {qa_path}")
     print(f"Total end-to-end time: {time.monotonic() - t_total:.2f}s")
     return bundle, json_path, qa_path

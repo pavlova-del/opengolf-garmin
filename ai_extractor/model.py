@@ -99,8 +99,8 @@ class FocalDiceLoss(nn.Module):
     def __init__(self, class_weights=None, gamma: float = 1.5, dice_weight: float = 0.6):
         super().__init__()
         if class_weights is None:
-            # Upweight small high-value targets (green, tee, bunker) relative to background
-            class_weights = [0.35, 1.0, 2.6, 2.6, 2.2, 1.3]
+            # Upweight foreground turf/hazard features relative to background
+            class_weights = [0.30, 1.45, 2.4, 2.9, 2.4, 1.3]
         self.register_buffer("weights", torch.tensor(class_weights, dtype=torch.float32))
         self.gamma = gamma
         self.dice_weight = dice_weight

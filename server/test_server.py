@@ -151,6 +151,45 @@ class CourseServerTests(unittest.TestCase):
         self.assertEqual(deduped[0]["dist"], 450)
         self.assertEqual(deduped[1]["id"], "relation/3998673")
 
+    def test_ai_fallback_called_for_unmapped_us_course_and_skipped_outside_us(self):
+        svc = CourseService(cache_dir=self.tmp.name, ai_url="https://modal.example/extract", ai_token="secret")
+        us_course = {
+            "type": "way", "id": 300710013,
+            "tags": {"name": "Holly Hills Country Club"},
+            "bounds": {"minlat": 30.784, "minlon": -87.784, "maxlat": 30.790, "maxlon": -87.772},
+        }
+        zim_course = {
+            "type": "relation", "id": 7653064,
+            "tags": {"name": "Borrowdale Brooke Golf Club"},
+            "bounds": {"minlat": -17.723, "minlon": 31.134, "maxlat": -17.709, "maxlon": 31.151},
+        }
+        fake_ai_bundle = {
+            "course": {
+                "id": "way/300710013", "name": "Holly Hills Country Club",
+                "src": "OpenGolf AI (naip 2025-09-17)", "hasMaps": True,
+                "holes": [{"n": 1, "par": 4, "len": 350, "tee": [30785000, -87780000], "m": [30788000, -87778000]}],
+            },
+            "maps": {"1": {"views": []}},
+            "_meta": {"hole_src": "ai_naip"},
+        }
+        fake_resp = mock.Mock(status_code=200)
+        fake_resp.json.return_value = fake_ai_bundle
+
+        with mock.patch.object(svc, "_fetch_osm_course", return_value=(us_course, [])), \
+             mock.patch("server.app.requests.post", return_value=fake_resp) as post_mock:
+            diag = {}
+            bundle = svc.get_course_bundle("way/300710013", diag=diag)
+            self.assertEqual(bundle["course"]["name"], "Holly Hills Country Club")
+            self.assertEqual(diag["hole_src"], "ai_naip")
+            self.assertEqual(post_mock.call_count, 1)
+            self.assertEqual(post_mock.call_args.kwargs["headers"]["Authorization"], "Bearer secret")
+
+        with mock.patch.object(svc, "_fetch_osm_course", return_value=(zim_course, [])), \
+             mock.patch("server.app.requests.post") as post_mock:
+            with self.assertRaises(LookupError):
+                svc.get_course_bundle("relation/7653064")
+            self.assertEqual(post_mock.call_count, 0)
+
     def test_search_candidates_avoid_duplicate_golf_and_clean_addresses(self):
         c1 = CourseService._search_candidates("Holly Hills Municipal Golf Course")
         self.assertEqual(c1[0], "Holly Hills Municipal Golf Course")

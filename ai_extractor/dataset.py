@@ -37,12 +37,20 @@ DATA_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data")
 SEED_AREAS = [
     ("alabama_mobile", 30.60, -87.88),     # Near Holly Hills / Gulf Coast turf
     ("florida_tampa", 28.05, -82.45),      # Southern Bermuda grass + water hazards
+    ("florida_orlando", 28.45, -81.45),    # Resort / lake fairways
     ("georgia_atlanta", 33.90, -84.35),    # Southeast pine & Bermuda fairways
+    ("sc_myrtle", 33.72, -78.90),          # Coastal South Carolina
     ("nc_pinehurst", 35.19, -79.47),       # Sandhills / Carolina pines
-    ("california_monterey", 36.57, -121.95),  # Coastal California (Pebble Beach etc.)
+    ("texas_austin", 30.30, -97.80),       # Texas Hill Country / dry rough
+    ("texas_dallas", 32.90, -96.85),       # Southern Plains Bermuda
+    ("california_monterey", 36.57, -121.95),  # Coastal California
+    ("california_sandiego", 32.92, -117.18),  # Southern California dry canyons
     ("arizona_scottsdale", 33.62, -111.90),   # Desert / dry rough contrast
-    ("illinois_chicago", 42.08, -87.85),   # Cool-season bentgrass / Midwest
-    ("ny_longisland", 40.75, -73.45),      # Northeast / Bethpage region
+    ("colorado_denver", 39.65, -104.95),      # High plains / semi-arid
+    ("oregon_portland", 45.45, -122.75),      # Pacific Northwest tree-lined
+    ("illinois_chicago", 42.08, -87.85),      # Cool-season bentgrass / Midwest
+    ("ohio_columbus", 40.05, -83.05),         # Parkland Midwest
+    ("ny_longisland", 40.75, -73.45),         # Northeast / Bethpage region
 ]
 
 # Z-order for rasterization: later classes overwrite earlier ones so small

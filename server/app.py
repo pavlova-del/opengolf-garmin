@@ -55,6 +55,8 @@ COURSE_TTL_S = int(os.environ.get("OPENGOLF_COURSE_TTL_S", str(7 * 86400)))
 QUERY_TTL_S = int(os.environ.get("OPENGOLF_QUERY_TTL_S", "600"))
 RATE_LIMIT_PER_MIN = int(os.environ.get("OPENGOLF_RATE_LIMIT", "120"))
 STATS_TOKEN = os.environ.get("OPENGOLF_STATS_TOKEN", "").strip()
+AI_EXTRACTOR_URL = os.environ.get("OPENGOLF_AI_URL", "").strip()
+AI_EXTRACTOR_TOKEN = os.environ.get("OPENGOLF_AI_TOKEN", "").strip()
 
 
 def classify_client(user_agent: str) -> str:
@@ -248,9 +250,17 @@ class TTLCache:
 
 
 class CourseService:
-    def __init__(self, cache_dir: str = CACHE_DIR, course_ttl_s: int = COURSE_TTL_S):
+    def __init__(
+        self,
+        cache_dir: str = CACHE_DIR,
+        course_ttl_s: int = COURSE_TTL_S,
+        ai_url: str = None,
+        ai_token: str = None,
+    ):
         self.cache_dir = cache_dir
         self.course_ttl_s = course_ttl_s
+        self.ai_url = AI_EXTRACTOR_URL if ai_url is None else ai_url.strip()
+        self.ai_token = AI_EXTRACTOR_TOKEN if ai_token is None else ai_token.strip()
         self.query_cache = TTLCache()
         self._build_locks = defaultdict(threading.Lock)
         self._locks_guard = threading.Lock()
@@ -571,12 +581,61 @@ class CourseService:
                 diag["cache"] = "miss"
             course, feats = self._fetch_osm_course(m.group(1), m.group(2), diag=diag)
             t_b0 = time.monotonic()
-            bundle = self.build_bundle(osm_id, course, feats, diag=diag)
+            try:
+                bundle = self.build_bundle(osm_id, course, feats, diag=diag)
+            except LookupError:
+                bundle = self._try_ai_fallback(osm_id, course, diag=diag)
+                if bundle is None:
+                    raise
             if diag is not None:
                 diag["build_ms"] = int((time.monotonic() - t_b0) * 1000)
                 self._apply_bundle_diag(bundle, diag)
             self._write_disk_cache(osm_id, bundle)
             return bundle
+
+    @staticmethod
+    def _supports_ai_imagery(bounds: dict) -> bool:
+        """True when free open-license high-res imagery covers the course bbox (US NAIP)."""
+        s = bounds.get("minlat", 0.0)
+        w = bounds.get("minlon", 0.0)
+        in_conus = (24.0 <= s <= 50.0) and (-125.5 <= w <= -66.5)
+        in_hi = (18.5 <= s <= 22.5) and (-161.0 <= w <= -154.0)
+        return in_conus or in_hi
+
+    def _try_ai_fallback(self, osm_id: str, course: dict, diag: dict = None):
+        """Delegate unmapped courses inside open-imagery regions to the Modal GPU extractor."""
+        if not self.ai_url:
+            return None
+        bounds = course.get("bounds") or {}
+        if not self._supports_ai_imagery(bounds):
+            return None
+        pad = 0.0006
+        payload = {
+            "id": osm_id,
+            "name": (course.get("tags", {}).get("name") or "Golf Course").strip(),
+            "bbox": [
+                bounds["minlat"] - pad,
+                bounds["minlon"] - pad,
+                bounds["maxlat"] + pad,
+                bounds["maxlon"] + pad,
+            ],
+            "boundary": course.get("boundary"),
+        }
+        headers = {"User-Agent": USER_AGENT, "Content-Type": "application/json"}
+        if self.ai_token:
+            headers["Authorization"] = f"Bearer {self.ai_token}"
+        try:
+            r = requests.post(self.ai_url, json=payload, headers=headers, timeout=45)
+            if r.status_code != 200:
+                return None
+            bundle = r.json()
+            if isinstance(bundle, dict) and isinstance(bundle.get("course", {}).get("holes"), list) and bundle["course"]["holes"]:
+                if diag is not None:
+                    diag["fetch_src"] = "ai_modal"
+                return bundle
+        except (requests.RequestException, ValueError):
+            pass
+        return None
 
     @staticmethod
     def _apply_bundle_diag(bundle: dict, diag: dict):
@@ -598,7 +657,7 @@ class CourseService:
             prefix = "R" if osm_type == "relation" else "W"
             r = requests.get(
                 "https://nominatim.openstreetmap.org/lookup",
-                params={"osm_ids": f"{prefix}{osm_num}", "format": "geojson"},
+                params={"osm_ids": f"{prefix}{osm_num}", "format": "geojson", "polygon_geojson": "1"},
                 headers={"User-Agent": USER_AGENT, "Accept": "application/json"},
                 timeout=8,
             )
@@ -612,6 +671,7 @@ class CourseService:
                     "id": int(osm_num),
                     "tags": {"name": (f0.get("properties") or {}).get("name") or "Golf Course"},
                     "bounds": {"minlat": s0, "minlon": w0, "maxlat": n0, "maxlon": e0},
+                    "boundary": f0.get("geometry"),
                 }
                 if diag is not None:
                     diag["lookup_src"] = "nominatim"

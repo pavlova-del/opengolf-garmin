@@ -772,7 +772,7 @@ def build(course, feats):
             add_hole_line(idx, par, hcp, line)
 
     # Fallback 2: course has golf=green polygons (and optional fairways/tees)
-    # mapped on OSM, without golf=hole centerline ways.
+    # mapped on OSM or AI-extracted, without golf=hole centerline ways.
     if not holes and greens:
         fairway_polys = polys("fairway")
         tee_clusters = []
@@ -789,45 +789,85 @@ def build(course, feats):
             return (0, int(m.group())) if m else (1, g["id"])
 
         ordered_greens = sorted(greens, key=green_sort_key)[:27]
+        used_tees = set()
+        used_fws = set()
+        synth_lines = {}
+
+        # Pass A: match greens with an adjacent fairway corridor first (par 4 / par 5).
         for idx, g in enumerate(ordered_greens, 1):
             gm = g["mid"]
-            near_fw = min(
-                ((ring_dist(fw["rings"][0], g["rings"][0]), fw) for fw in fairway_polys),
-                key=lambda x: x[0],
-                default=(math.inf, None),
-            )
-            fw = near_fw[1] if near_fw[0] <= 60.0 else None
-            line = None
-            if fw is not None:
-                far_pt = max(fw["rings"][0], key=lambda p: dist(p, gm))
-                fw_mid = fw["mid"]
-                fw_d = dist(fw_mid, gm)
-                # Prefer a tee cluster near the far end of the fairway and behind it.
-                cand_t = min(
-                    (
-                        (min(dist(t["mid"], far_pt) for t in cl), cl)
-                        for cl in tee_clusters
-                        if max(dist(t["mid"], gm) for t in cl) > max(fw_d, 80.0)
-                    ),
-                    key=lambda x: x[0],
-                    default=(math.inf, None),
+            fw_cands = []
+            for fi, fw in enumerate(fairway_polys):
+                if fi in used_fws:
+                    continue
+                d_fg = ring_dist(fw["rings"][0], g["rings"][0])
+                if d_fg <= 75.0:
+                    fw_cands.append((d_fg, fi, fw))
+            if not fw_cands:
+                continue
+            _, fi, fw = min(fw_cands, key=lambda x: x[0])
+            used_fws.add(fi)
+            far_pt = max(fw["rings"][0], key=lambda p: dist(p, gm))
+            fw_mid = fw["mid"]
+            fw_d = dist(fw_mid, gm)
+            # Direction from green -> far end of fairway; prefer tees aligned beyond the fairway.
+            vx, vy = far_pt[0] - gm[0], far_pt[1] - gm[1]
+            vnorm = math.hypot(vx, vy)
+            best_t = (math.inf, -1, None)
+            for ti, cl in enumerate(tee_clusters):
+                if ti in used_tees:
+                    continue
+                d_far = min(dist(t["mid"], far_pt) for t in cl)
+                if d_far > 140.0:
+                    continue
+                bt = max(cl, key=lambda t: dist(t["mid"], gm))["mid"]
+                d_gm = dist(bt, gm)
+                if d_gm <= max(fw_d, 100.0):
+                    continue
+                # Check alignment along fairway axis (avoid lateral neighbor tees)
+                if vnorm > 1.0:
+                    cos_a = ((bt[0] - gm[0]) * vx + (bt[1] - gm[1]) * vy) / (d_gm * vnorm)
+                    if cos_a < 0.45:
+                        continue
+                if d_far < best_t[0]:
+                    best_t = (d_far, ti, bt)
+            if best_t[2] is not None:
+                used_tees.add(best_t[1])
+                back_tee = best_t[2]
+            else:
+                back_tee = far_pt
+            if dist(back_tee, gm) >= 85.0:
+                synth_lines[idx] = [back_tee, fw_mid, gm]
+
+        # Pass B: remaining greens (par 3s or courses with sparse fairways) paired to unused tee clusters.
+        for idx, g in enumerate(ordered_greens, 1):
+            if idx in synth_lines:
+                continue
+            gm = g["mid"]
+            cand = []
+            for ti, cl in enumerate(tee_clusters):
+                if ti in used_tees:
+                    continue
+                bt = max(cl, key=lambda t: dist(t["mid"], gm))["mid"]
+                d = dist(bt, gm)
+                if not (90.0 <= d <= 360.0):
+                    continue
+                # Don't steal a tee sitting directly on another hole's green edge (< 28m) if a cleaner one exists
+                near_other = min(
+                    (dist(bt, og["mid"]) for og in ordered_greens if og["id"] != g["id"]),
+                    default=math.inf,
                 )
-                back_tee = max(cand_t[1], key=lambda t: dist(t["mid"], gm))["mid"] if cand_t[0] <= 120.0 else far_pt
-                if dist(back_tee, gm) >= 70.0:
-                    line = [back_tee, fw_mid, gm]
-            if line is None:
-                cand = [
-                    (min(dist(t["mid"], gm) for t in cl), cl)
-                    for cl in tee_clusters
-                ]
-                cand = [(d, cl) for d, cl in cand if 70.0 <= d <= 260.0]
-                if cand:
-                    cl = min(cand, key=lambda x: x[0])[1]
-                    back_tee = max(cl, key=lambda t: dist(t["mid"], gm))["mid"]
-                    line = [back_tee, gm]
-                else:
-                    line = [(gm[0], gm[1] - 150.0), gm]
-            add_hole_line(idx, None, None, line)
+                penalty = 60.0 if near_other < 28.0 else 0.0
+                cand.append((d + penalty, ti, bt))
+            if cand:
+                _, ti, bt = min(cand, key=lambda x: x[0])
+                used_tees.add(ti)
+                synth_lines[idx] = [bt, gm]
+            else:
+                synth_lines[idx] = [(gm[0], gm[1] - 150.0), gm]
+
+        for idx in range(1, len(ordered_greens) + 1):
+            add_hole_line(idx, None, None, synth_lines[idx])
 
     hole_maps(played, kinds, ll6)
     holes.sort(key=lambda r: r["n"])
