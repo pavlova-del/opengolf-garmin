@@ -110,7 +110,7 @@ class GolfExtractorService:
             raise HTTPException(status_code=400, detail="Expected {id, name, bbox: [s,w,n,e]}")
 
         # 1. Return permanently cached bundle in ~100ms if already extracted before.
-        volume.reload()
+        await volume.reload.aio()
         cpath = self._bundle_path(osm_id)
         if os.path.exists(cpath) and not body.get("force"):
             with open(cpath, "r", encoding="utf-8") as fh:
@@ -146,5 +146,5 @@ class GolfExtractorService:
         os.makedirs(BUNDLE_DIR, exist_ok=True)
         with open(cpath, "w", encoding="utf-8") as fh:
             json.dump(bundle, fh, separators=(",", ":"))
-        volume.commit()
+        await volume.commit.aio()
         return bundle
