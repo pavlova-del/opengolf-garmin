@@ -765,7 +765,7 @@ def build(course, feats):
 
     hole_maps(played, kinds, ll6)
     holes.sort(key=lambda r: r["n"])
-    report.sort()
+    report.sort(key=lambda r: r[0])
     shared = sorted(sorted(v) for v in claims.values() if len(v) > 1)
     return holes, report, counts, unnumbered, sorted(flipped), shared
 

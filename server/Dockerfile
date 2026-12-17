@@ -13,4 +13,4 @@ ENV OPENGOLF_CACHE_DIR=/tmp/opengolf-cache
 ENV PORT=8080
 EXPOSE 8080
 
-CMD ["sh", "-c", "gunicorn -w 2 --threads 4 -t 90 -b 0.0.0.0:${PORT} server.app:wsgi_app"]
+CMD ["sh", "-c", "gunicorn -w 1 --threads 8 -t 90 -b 0.0.0.0:${PORT} server.app:wsgi_app"]

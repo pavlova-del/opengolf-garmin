@@ -40,7 +40,7 @@ if ROOT_DIR not in sys.path:
 
 import extract_course  # noqa: E402
 
-SERVICE_VERSION = "3.0.0"
+SERVICE_VERSION = "3.0.1"
 OSM_ID_RE = re.compile(r"^(way|relation)/(\d{1,12})$")
 NOMINATIM_URL = "https://nominatim.openstreetmap.org/search"
 OVERPASS_MIRRORS = [
