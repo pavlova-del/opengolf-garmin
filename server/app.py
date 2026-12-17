@@ -477,12 +477,56 @@ _default_service = CourseService()
 _default_limiter = RateLimiter(RATE_LIMIT_PER_MIN)
 
 
+def format_request_log(path: str, query: dict, status: int, payload: dict, elapsed_ms: int) -> str:
+    """Build a single-line, privacy-safe log message (no IPs or GPS coordinates)."""
+    def qval(name: str) -> str:
+        vals = query.get(name)
+        return (vals[0] if vals else "").replace("\n", " ").replace("\r", " ").strip()
+
+    parts = [f"[opengolf-api] GET {path}", f"status={status}", f"ms={elapsed_ms}"]
+    if path == "/v1/nearby":
+        if status == 200 and isinstance(payload.get("courses"), list):
+            parts.append(f"results={len(payload['courses'])}")
+    elif path == "/v1/search":
+        q = qval("q")[:40]
+        if q:
+            parts.append(f"q={q!r}")
+        if status == 200 and isinstance(payload.get("courses"), list):
+            parts.append(f"results={len(payload['courses'])}")
+    elif path == "/v1/course":
+        osm_id = qval("id")[:32]
+        if osm_id:
+            parts.append(f"id={osm_id}")
+        if status == 200:
+            name = str(payload.get("name") or "")[:48]
+            if name:
+                parts.append(f"name={name!r}")
+            holes = payload.get("holes")
+            if isinstance(holes, list):
+                parts.append(f"holes={len(holes)}")
+            parts.append(f"maps={bool(payload.get('hasMaps'))}")
+    elif path == "/v1/hole":
+        osm_id = qval("id")[:32]
+        n = qval("n")[:8]
+        if osm_id:
+            parts.append(f"id={osm_id}")
+        if n:
+            parts.append(f"n={n}")
+    if status >= 400 and isinstance(payload, dict) and payload.get("error"):
+        parts.append(f"err={str(payload['error'])[:80]!r}")
+    return " ".join(parts)
+
+
 def wsgi_app(environ, start_response):
+    t0 = time.monotonic()
     path = environ.get("PATH_INFO", "/")
     query = parse_qs(environ.get("QUERY_STRING", ""))
     client_ip = (environ.get("HTTP_X_FORWARDED_FOR") or environ.get("REMOTE_ADDR") or "unknown").split(",")[0].strip()
     status, payload, max_age = dispatch(_default_service, _default_limiter, path, query, client_ip)
     body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    if path not in ("/", "/health") or status >= 400:
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
+        print(format_request_log(path, query, status, payload, elapsed_ms), flush=True)
     status_text = {200: "200 OK", 400: "400 Bad Request", 404: "404 Not Found",
                    429: "429 Too Many Requests", 502: "502 Bad Gateway"}.get(status, f"{status} Error")
     headers = [

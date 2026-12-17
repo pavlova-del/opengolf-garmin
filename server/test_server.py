@@ -10,7 +10,7 @@ from unittest import mock
 
 import requests
 
-from server.app import CourseService, RateLimiter, dispatch, make_handler
+from server.app import CourseService, RateLimiter, dispatch, format_request_log, make_handler
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BURNS_RAW = os.path.join(ROOT, "burns_raw.json")
@@ -46,6 +46,33 @@ class CourseServerTests(unittest.TestCase):
         self.assertEqual(dispatch(self.service, tight, "/v1/search", {"q": ["a"]}, "1.2.3.4")[0], 400)
         self.assertEqual(dispatch(self.service, tight, "/v1/search", {"q": ["a"]}, "1.2.3.4")[0], 400)
         self.assertEqual(dispatch(self.service, tight, "/v1/search", {"q": ["a"]}, "1.2.3.4")[0], 429)
+
+    def test_format_request_log_privacy_and_fields(self):
+        nearby_line = format_request_log(
+            "/v1/nearby",
+            {"lat": ["-35.22123"], "lon": ["149.00123"]},
+            200,
+            {"courses": [{"id": "way/1"}, {"id": "way/2"}]},
+            125,
+        )
+        self.assertIn("GET /v1/nearby status=200 ms=125 results=2", nearby_line)
+        self.assertNotIn("-35.22", nearby_line)
+        self.assertNotIn("149.00", nearby_line)
+
+        course_line = format_request_log(
+            "/v1/course",
+            {"id": ["relation/4180856"]},
+            200,
+            {"name": "Belconnen Golf Course", "holes": [{}] * 18, "hasMaps": True},
+            410,
+        )
+        self.assertIn("id=relation/4180856", course_line)
+        self.assertIn("name='Belconnen Golf Course'", course_line)
+        self.assertIn("holes=18 maps=True", course_line)
+
+        err_line = format_request_log("/v1/course", {"id": ["way/999"]}, 404, {"error": "Not found"}, 88)
+        self.assertIn("status=404", err_line)
+        self.assertIn("err='Not found'", err_line)
 
     def test_build_bundle_and_http_endpoints_from_real_osm_fixture(self):
         if not os.path.exists(BURNS_RAW):
