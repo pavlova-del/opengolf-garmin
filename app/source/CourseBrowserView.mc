@@ -26,15 +26,20 @@ class WelcomeView extends WatchUi.View {
         dc.setColor(Graphics.COLOR_GREEN, Graphics.COLOR_TRANSPARENT);
         dc.drawText(cx, (h * 0.22f).toNumber(), Graphics.FONT_MEDIUM, "OpenGolf", vc);
 
+        var savedCount = CourseStore.listCourses().size();
+        var subLine = savedCount == 0
+            ? "No course loaded"
+            : (savedCount == 1 ? "1 course saved" : savedCount.toString() + " courses saved");
         dc.setColor(Graphics.COLOR_WHITE, Graphics.COLOR_TRANSPARENT);
-        dc.drawText(cx, (h * 0.42f).toNumber(), Graphics.FONT_TINY, "No course loaded", vc);
+        dc.drawText(cx, (h * 0.42f).toNumber(), Graphics.FONT_TINY, subLine, vc);
 
         dc.setColor(Graphics.COLOR_LT_GRAY, Graphics.COLOR_TRANSPARENT);
-        var gpsMsg = $.app().lastPos != null ? "GPS ready" : "Waiting for GPS...";
+        var gpsMsg = $.app().lastPos != null ? "GPS ready" : "GPS acquiring...";
         dc.drawText(cx, (h * 0.56f).toNumber(), Graphics.FONT_XTINY, gpsMsg, vc);
 
         dc.setColor(Graphics.COLOR_WHITE, Graphics.COLOR_TRANSPARENT);
-        dc.drawText(cx, (h * 0.72f).toNumber(), Graphics.FONT_XTINY, "START to load course", vc);
+        var actionLine = savedCount == 0 ? "START to load course" : "START for courses";
+        dc.drawText(cx, (h * 0.72f).toNumber(), Graphics.FONT_XTINY, actionLine, vc);
 
         dc.setColor(Graphics.COLOR_DK_GRAY, Graphics.COLOR_TRANSPARENT);
         dc.drawText(cx, (h * 0.87f).toNumber(), Graphics.FONT_XTINY, "OSM worldwide data", vc);
@@ -205,18 +210,10 @@ class CourseManagerDelegate extends WatchUi.Menu2InputDelegate {
         var round = _round;
         var pos = round != null && round.pos != null ? round.pos : $.app().lastPos;
         if (pos == null) {
-            // Fall back to watch's last known position if available.
-            var info = Position.getInfo();
-            var loc = info != null ? info.position : null;
-            if (loc != null && info.accuracy >= Position.QUALITY_LAST_KNOWN) {
-                var rads = loc.toRadians();
-                if (rads[0] > -1.58d && rads[0] < 1.58d && !(rads[0] == 0.0d && rads[1] == 0.0d)) {
-                    pos = rads;
-                }
-            }
+            pos = $.readWatchFallbackPos();
         }
         if (pos == null) {
-            $.toast("Wait for GPS fix first");
+            $.toast("Step outside for GPS, or use Search");
             return;
         }
         var latDeg = pos[0] * 57.29577951308232d;

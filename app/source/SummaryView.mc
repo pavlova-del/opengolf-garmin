@@ -1,6 +1,5 @@
 import Toybox.Graphics;
 import Toybox.Lang;
-import Toybox.System;
 import Toybox.WatchUi;
 
 //! Scrollable round scorecard: totals plus hole | par | score | putts | fairway | penalties.
@@ -80,9 +79,10 @@ class SummaryView extends WatchUi.View {
             }
         }
 
-        var footer = r.finished ? "BACK to exit" : "BACK to return";
+        var footer = r.finished ? "START courses / BACK home" : "BACK to return";
         if (count > ROWS) {
-            footer = (offset + 1).toString() + "-" + (offset + visible).toString() + "/" + count + "  " + (r.finished ? "BACK exit" : "BACK");
+            footer = (offset + 1).toString() + "-" + (offset + visible).toString() + "/" + count
+                + (r.finished ? "  START/BACK" : "  BACK");
         }
         dc.setColor(Graphics.COLOR_DK_GRAY, Graphics.COLOR_TRANSPARENT);
         dc.drawText(cx, (h * 0.89f).toNumber(), Graphics.FONT_XTINY, footer, vc);
@@ -110,9 +110,20 @@ class SummaryDelegate extends WatchUi.BehaviorDelegate {
         return true;
     }
 
+    public function onSelect() as Boolean {
+        if (_round.finished) {
+            WatchUi.popView(WatchUi.SLIDE_IMMEDIATE);
+            $.app().returnToHome(true);
+            return true;
+        }
+        return false;
+    }
+
     public function onBack() as Boolean {
         if (_round.finished) {
-            System.exit();
+            WatchUi.popView(WatchUi.SLIDE_IMMEDIATE);
+            $.app().returnToHome(false);
+            return true;
         }
         WatchUi.popView(WatchUi.SLIDE_RIGHT);
         return true;

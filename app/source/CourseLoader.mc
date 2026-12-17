@@ -171,10 +171,12 @@ class CourseLoader {
                 if (!data.hasKey("name")) {
                     data["name"] = item["name"];
                 }
+                // Read hasMaps BEFORE saveCourse(), which overwrites data["hasMaps"] = false
+                // until per-hole vector maps finish downloading.
+                var wantMaps = data["hasMaps"] instanceof Boolean && (data["hasMaps"] as Boolean);
                 var entry = CourseStore.saveCourse(data, false, _protectId);
                 _downloadSlot = entry["slot"] as Number;
                 _downloadCourseId = entry["id"] as String;
-                var wantMaps = data["hasMaps"] instanceof Boolean && (data["hasMaps"] as Boolean);
                 if (wantMaps) {
                     _downloadHoleNums = new [holes.size()] as Array<Number>;
                     for (var i = 0; i < holes.size(); i++) {

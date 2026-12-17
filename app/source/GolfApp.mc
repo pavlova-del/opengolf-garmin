@@ -1,3 +1,4 @@
+import Toybox.Activity;
 import Toybox.Application;
 import Toybox.Attention;
 import Toybox.Lang;
@@ -6,7 +7,7 @@ import Toybox.WatchUi;
 
 //! Shown in the round menu and About screen.
 //! Bump it with the version you enter when uploading to the Connect IQ store.
-const APP_VERSION = "3.0.0";
+const APP_VERSION = "3.0.1";
 
 //! True while the distance or map screen is on top, i.e. not mid-menu or mid-score.
 var mainScreenShown as Boolean = false;
@@ -94,6 +95,18 @@ class GolfApp extends Application.AppBase {
         WatchUi.switchToView(new $.DistanceView(round), new $.DistanceDelegate(round), WatchUi.SLIDE_IMMEDIATE);
     }
 
+    //! Return to the home screen after finishing a round, re-enabling GPS so
+    //! the user can pick or download another course without restarting the app.
+    (:typecheck(false))
+    public function returnToHome(openCourses as Boolean) as Void {
+        _round = null;
+        Position.enableLocationEvents(Position.LOCATION_CONTINUOUS, method(:onPosition));
+        WatchUi.switchToView(new $.WelcomeView(), new $.WelcomeDelegate(), WatchUi.SLIDE_IMMEDIATE);
+        if (openCourses) {
+            $.showCourseManager(null);
+        }
+    }
+
     //! Score so far on the watch face's glance loop; see GolfGlance.
     (:glance)
     public function getGlanceView() as [GlanceView] or [GlanceView, GlanceViewDelegate] or Null {
@@ -105,30 +118,53 @@ class GolfApp extends Application.AppBase {
     (:typecheck(false))
     public function getInitialView() as [Views] or [Views, InputDelegates] {
         Position.enableLocationEvents(Position.LOCATION_CONTINUOUS, method(:onPosition));
-        var initInfo = Position.getInfo();
-        var initLoc = initInfo != null ? initInfo.position : null;
-        if (initLoc != null && initInfo.accuracy >= Position.QUALITY_LAST_KNOWN) {
-            var rads = initLoc.toRadians();
-            if (rads[0] > -1.58d && rads[0] < 1.58d && !(rads[0] == 0.0d && rads[1] == 0.0d)) {
-                lastPos = rads;
-                lastQuality = initInfo.accuracy;
+        var fallbackPos = $.readWatchFallbackPos();
+        if (fallbackPos != null) {
+            lastPos = fallbackPos;
+            if (lastQuality < Position.QUALITY_LAST_KNOWN) {
+                lastQuality = Position.QUALITY_LAST_KNOWN;
             }
         }
+        // Only auto-resume a round if one was actually in progress (saved courseId).
+        // After finishing a round, open the home screen so the user can pick any course.
         var savedId = Storage.getValue("courseId");
         var course = savedId instanceof String ? CourseStore.loadCourse(savedId) : null;
-        if (course == null) {
-            course = CourseStore.loadActiveOrFirstCourse();
-        }
         if (course == null) {
             return [new $.WelcomeView(), new $.WelcomeDelegate()];
         }
         var round = new $.Round(course);
+        if (lastPos != null) {
+            round.pos = lastPos;
+            round.quality = lastQuality;
+        }
         _round = round;
         if (!round.isRecording()) {
             $.toast("Not recording: watch is busy");
         }
         return [new $.DistanceView(round), new $.DistanceDelegate(round)];
     }
+}
+
+//! Read any cached watch GPS coordinates (Position.getInfo or last Activity location)
+//! so Find Nearby works indoors before a fresh satellite lock completes.
+function readWatchFallbackPos() as Array<Double>? {
+    var initInfo = Position.getInfo();
+    var initLoc = initInfo != null ? initInfo.position : null;
+    if (initLoc != null) {
+        var rads = initLoc.toRadians();
+        if (rads[0] > -1.58d && rads[0] < 1.58d && !(rads[0] == 0.0d && rads[1] == 0.0d)) {
+            return rads;
+        }
+    }
+    var actInfo = Activity.getActivityInfo();
+    var actLoc = actInfo != null ? actInfo.currentLocation : null;
+    if (actLoc != null) {
+        var rads2 = actLoc.toRadians();
+        if (rads2[0] > -1.58d && rads2[0] < 1.58d && !(rads2[0] == 0.0d && rads2[1] == 0.0d)) {
+            return rads2;
+        }
+    }
+    return null;
 }
 
 function app() as GolfApp {
