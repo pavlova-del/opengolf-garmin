@@ -20,6 +20,8 @@ Deploy instructions:
        modal deploy ai_extractor/modal_app.py
   5. Set OPENGOLF_AI_URL (printed by `modal deploy`) and OPENGOLF_AI_TOKEN on Render.
 """
+from __future__ import annotations
+
 import hashlib
 import json
 import os
@@ -57,13 +59,17 @@ image = (
 volume = modal.Volume.from_name(VOLUME_NAME, create_if_missing=True)
 app = modal.App(APP_NAME, image=image)
 
+with image.imports():
+    from fastapi import HTTPException, Request
+
 
 @app.cls(
-    gpu="T4",
+    cpu=4.0,
+    memory=4096,
     scaledown_window=10,
     timeout=90,
     volumes={CACHE_ROOT: volume},
-    secrets=[modal.Secret.from_name("opengolf-ai-secret", required=False)],
+    secrets=[modal.Secret.from_name("opengolf-ai-secret")],
 )
 class GolfExtractorService:
     @modal.enter()
@@ -84,14 +90,17 @@ class GolfExtractorService:
         return os.path.join(BUNDLE_DIR, f"{safe}.json")
 
     @modal.fastapi_endpoint(method="POST", docs=False)
-    def extract(self, body: dict, authorization: str = ""):
-        from fastapi import HTTPException
-
+    async def extract(self, request: Request):
         expected = os.environ.get("OPENGOLF_AI_TOKEN", "").strip()
         if expected:
-            supplied = authorization[7:].strip() if authorization.lower().startswith("bearer ") else ""
+            auth = request.headers.get("authorization", "")
+            supplied = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
             if supplied != expected:
                 raise HTTPException(status_code=403, detail="Forbidden")
+        try:
+            body = await request.json()
+        except Exception:
+            raise HTTPException(status_code=400, detail="Invalid JSON body")
 
         osm_id = str(body.get("id") or "").strip()
         name = str(body.get("name") or osm_id).strip()
@@ -122,7 +131,7 @@ class GolfExtractorService:
                 model=self.model,
                 device=self.device,
                 gsd_m=0.6,
-                tta=True,
+                tta=(self.device.type == "cuda"),
             )
         except LookupError as ex:
             raise HTTPException(status_code=404, detail=str(ex))
