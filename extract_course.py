@@ -687,6 +687,48 @@ def render_view(shapes, frame, widen, s0):
 
 
 # -------------------------------------------------------------------- Main --
+def _boundary_polygons(course, proj):
+    """Parse optional GeoJSON Polygon/MultiPolygon boundary into projected [(outer, holes, box)]."""
+    geom = course.get("boundary")
+    if not isinstance(geom, dict):
+        return []
+    gtype = geom.get("type")
+    coords = geom.get("coordinates") or []
+    raw_polys = [coords] if gtype == "Polygon" else (coords if gtype == "MultiPolygon" else [])
+    out = []
+    for poly in raw_polys:
+        if not poly or len(poly[0]) < 3:
+            continue
+        outer = [proj.fwd(lat, lon) for lon, lat in poly[0]]
+        holes = [[proj.fwd(lat, lon) for lon, lat in r] for r in poly[1:] if len(r) >= 3]
+        out.append((outer, holes, bbox_of(outer)))
+    return out
+
+
+def _point_in_boundary(p, bpolys) -> bool:
+    px, py = p[0], p[1]
+    for outer, holes, (x0, y0, x1, y1) in bpolys:
+        if x0 <= px <= x1 and y0 <= py <= y1 and inside(p, outer):
+            if not any(inside(p, hr) for hr in holes):
+                return True
+    return False
+
+
+def _line_in_boundary(line, bpolys) -> bool:
+    """True when at least half of a hole line's vertices or its midpoint lie inside the course polygon."""
+    if not bpolys:
+        return True
+    in_verts = sum(1 for p in line if _point_in_boundary(p, bpolys))
+    if in_verts * 2 >= len(line):
+        return True
+    total = sum(dist(a, c) for a, c in zip(line, line[1:]))
+    if total > 0.0:
+        mid = sub_line(line, total * 0.5, total * 0.5)[0]
+        if _point_in_boundary(mid, bpolys):
+            return True
+    return False
+
+
 def build(course, feats):
     b = course["bounds"]
     P = Proj((b["minlat"] + b["maxlat"]) / 2, (b["minlon"] + b["maxlon"]) / 2)
@@ -694,6 +736,7 @@ def build(course, feats):
     # Integer microdegrees: Monkey C parses JSON decimals as 32-bit floats (~1 m error).
     ll6 = lambda p: [round(v * 1e6) for v in P.inv(*p)]
 
+    bpolys = _boundary_polygons(course, P)
     counts = Counter(f["tags"].get("golf") or "water(natural)" for f in feats)
 
     def polys(kind):
@@ -751,6 +794,7 @@ def build(course, feats):
 
     holes, report, unnumbered, flipped = [], [], 0, []
     claims = defaultdict(list)
+    numbered_ways = []
     unnumbered_ways = []
     for h in (f for f in feats if f["type"] == "way" and f["tags"].get("golf") == "hole"):
         t = h["tags"]
@@ -764,7 +808,19 @@ def build(course, feats):
             unnumbered += 1
             unnumbered_ways.append((par, hcp, line))
             continue
-        add_hole_line(int(m.group()), par, hcp, line)
+        numbered_ways.append((int(m.group()), par, hcp, line))
+
+    # Exclude leaked holes from adjacent neighboring courses when the course boundary polygon is available.
+    if bpolys:
+        inside_numbered = [w for w in numbered_ways if _line_in_boundary(w[3], bpolys)]
+        if inside_numbered:
+            numbered_ways = inside_numbered
+        inside_unnumbered = [w for w in unnumbered_ways if _line_in_boundary(w[2], bpolys)]
+        if inside_unnumbered:
+            unnumbered_ways = inside_unnumbered
+
+    for n, par, hcp, line in numbered_ways:
+        add_hole_line(n, par, hcp, line)
 
     # Fallback 1: course has golf=hole ways but mapper omitted ref numbers.
     if not holes and unnumbered_ways:
@@ -774,6 +830,11 @@ def build(course, feats):
     # Fallback 2: course has golf=green polygons (and optional fairways/tees)
     # mapped on OSM or AI-extracted, without golf=hole centerline ways.
     if not holes and greens:
+        synth_greens = greens
+        if bpolys:
+            inside_greens = [g for g in greens if _point_in_boundary(g["mid"], bpolys)]
+            if inside_greens:
+                synth_greens = inside_greens
         fairway_polys = polys("fairway")
         tee_clusters = []
         for t in tees:
@@ -788,7 +849,7 @@ def build(course, feats):
             m = re.match(r"\d+", str(g.get("ref", "")))
             return (0, int(m.group())) if m else (1, g["id"])
 
-        ordered_greens = sorted(greens, key=green_sort_key)[:27]
+        ordered_greens = sorted(synth_greens, key=green_sort_key)[:27]
         used_tees = set()
         used_fws = set()
         synth_lines = {}

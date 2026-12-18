@@ -231,6 +231,53 @@ class CourseServerTests(unittest.TestCase):
         self.assertEqual(snap["unique_courses_loaded"], 1)
         self.assertEqual(len(snap["daily"]), 1)
 
+    def test_boundary_polygon_excludes_leaked_neighboring_course_holes(self):
+        # Course polygon covers lon [145.040..145.046]; a neighboring course hole at lon 145.050
+        # falls inside the padded rectangular bbox but outside the polygon and must be excluded.
+        course = {
+            "type": "way",
+            "id": 182809847,
+            "tags": {"name": "Cheltenham Golf Club"},
+            "bounds": {"minlat": -37.975, "minlon": 145.040, "maxlat": -37.968, "maxlon": 145.052},
+            "boundary": {
+                "type": "Polygon",
+                "coordinates": [[
+                    [145.040, -37.975], [145.046, -37.975],
+                    [145.046, -37.968], [145.040, -37.968],
+                    [145.040, -37.975],
+                ]],
+            },
+        }
+        feats = [
+            # Leaked neighbor hole #1 and #18 outside boundary polygon (placed first!)
+            {
+                "type": "way", "id": 10, "tags": {"golf": "hole", "ref": "1", "par": "5"},
+                "geometry": [{"lat": -37.974, "lon": 145.050}, {"lat": -37.970, "lon": 145.050}],
+            },
+            {
+                "type": "way", "id": 11, "tags": {"golf": "hole", "ref": "18", "par": "5"},
+                "geometry": [{"lat": -37.974, "lon": 145.051}, {"lat": -37.970, "lon": 145.051}],
+            },
+            # Real hole #1 + green inside Cheltenham boundary
+            {
+                "type": "way", "id": 20, "tags": {"golf": "hole", "ref": "1", "par": "4"},
+                "geometry": [{"lat": -37.974, "lon": 145.043}, {"lat": -37.971, "lon": 145.043}],
+            },
+            {
+                "type": "way", "id": 21, "tags": {"golf": "green"},
+                "geometry": [
+                    {"lat": -37.9711, "lon": 145.0429}, {"lat": -37.9711, "lon": 145.0431},
+                    {"lat": -37.9709, "lon": 145.0431}, {"lat": -37.9709, "lon": 145.0429},
+                    {"lat": -37.9711, "lon": 145.0429},
+                ],
+            },
+        ]
+        bundle = CourseService.build_bundle("way/182809847", course, feats)
+        holes = bundle["course"]["holes"]
+        self.assertEqual([h["n"] for h in holes], [1])
+        self.assertEqual(holes[0]["par"], 4)  # real Cheltenham hole, not neighbor's par 5
+        self.assertIn("1", bundle["maps"])
+
     def test_search_candidates_avoid_duplicate_golf_and_clean_addresses(self):
         c1 = CourseService._search_candidates("Holly Hills Municipal Golf Course")
         self.assertEqual(c1[0], "Holly Hills Municipal Golf Course")
