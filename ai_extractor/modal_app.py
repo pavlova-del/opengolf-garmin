@@ -34,6 +34,13 @@ VOLUME_NAME = "opengolf-ai-cache"
 CACHE_ROOT = "/cache"
 MODEL_PATH = f"{CACHE_ROOT}/models/golf_unet.pt"
 BUNDLE_DIR = f"{CACHE_ROOT}/bundles"
+STATS_PATH = f"{CACHE_ROOT}/stats.json"
+
+stats_image = (
+    modal.Image.debian_slim(python_version="3.12")
+    .pip_install("fastapi[standard]>=0.115.0")
+    .add_local_file("server/stats_store.py", "/app/stats_store.py")
+)
 
 image = (
     modal.Image.debian_slim(python_version="3.12")
@@ -148,3 +155,68 @@ class GolfExtractorService:
             json.dump(bundle, fh, separators=(",", ":"))
         await volume.commit.aio()
         return bundle
+
+
+@app.cls(
+    image=stats_image,
+    cpu=0.25,
+    memory=256,
+    max_containers=1,
+    scaledown_window=5,
+    timeout=30,
+    volumes={CACHE_ROOT: volume},
+    secrets=[modal.Secret.from_name("opengolf-ai-secret")],
+)
+class StatsService:
+    """Tiny PyTorch-free endpoint persisting OpenGolf /v1/stats across Render sleeps & redeploys."""
+
+    @modal.fastapi_endpoint(method="POST", docs=False)
+    async def sync(self, request: Request):
+        import sys
+        import tempfile
+
+        if "/app" not in sys.path:
+            sys.path.insert(0, "/app")
+        from stats_store import empty_raw_stats, merge_stats_delta
+
+        expected = os.environ.get("OPENGOLF_AI_TOKEN", "").strip()
+        if expected:
+            auth = request.headers.get("authorization", "")
+            supplied = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
+            if supplied != expected:
+                raise HTTPException(status_code=403, detail="Forbidden")
+
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        delta = body.get("delta") if isinstance(body, dict) else None
+
+        await volume.reload.aio()
+        state = None
+        if os.path.exists(STATS_PATH):
+            try:
+                with open(STATS_PATH, "r", encoding="utf-8") as fh:
+                    state = json.load(fh)
+            except (OSError, ValueError):
+                state = None
+        if not isinstance(state, dict) or "endpoints" not in state:
+            state = empty_raw_stats()
+
+        if isinstance(delta, dict) and (delta.get("endpoints") or delta.get("recent_issues")):
+            merge_stats_delta(state, delta)
+            os.makedirs(CACHE_ROOT, exist_ok=True)
+            fd, tmp = tempfile.mkstemp(dir=CACHE_ROOT, prefix=".stats_", suffix=".json")
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    json.dump(state, fh, separators=(",", ":"))
+                os.replace(tmp, STATS_PATH)
+            except Exception:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+                raise
+            await volume.commit.aio()
+
+        return state

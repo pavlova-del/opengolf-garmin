@@ -190,6 +190,47 @@ class CourseServerTests(unittest.TestCase):
                 svc.get_course_bundle("relation/7653064")
             self.assertEqual(post_mock.call_count, 0)
 
+    def test_persistent_stats_sync_survives_restarts_and_transient_errors(self):
+        from server.stats_store import empty_raw_stats, merge_stats_delta
+
+        remote_state = empty_raw_stats()
+
+        def fake_post(url, json=None, headers=None, timeout=None):
+            delta = (json or {}).get("delta")
+            if delta:
+                merge_stats_delta(remote_state, delta)
+            resp = mock.Mock(status_code=200)
+            resp.json.return_value = remote_state
+            return resp
+
+        # Container 1 records a course load, hits one transient flush failure, then succeeds.
+        c1 = StatsCollector(sync_url="https://modal.example/sync", sync_token="tok", flush_interval_s=999.0)
+        c1.record(
+            "/v1/course", 200, 400, "garmin",
+            {"cache": "miss", "hole_src": "synthesized", "maps_count": 18, "id": "way/1500801247"},
+            {"id": "way/1500801247", "name": "San Golf Dai Lai", "holes": [{}] * 18},
+        )
+        with mock.patch("server.app.requests.post", side_effect=requests.ConnectionError("offline")):
+            self.assertFalse(c1.flush())
+        with mock.patch("server.app.requests.post", side_effect=fake_post):
+            self.assertTrue(c1.flush())
+
+        # Container 2 starts fresh after Render sleep/redeploy and records another load -> totals accumulate.
+        c2 = StatsCollector(sync_url="https://modal.example/sync", sync_token="tok", flush_interval_s=999.0)
+        c2.record(
+            "/v1/course", 200, 200, "garmin",
+            {"cache": "hit", "hole_src": "synthesized", "maps_count": 18, "id": "way/1500801247"},
+            {"id": "way/1500801247", "name": "San Golf Dai Lai", "holes": [{}] * 18},
+        )
+        with mock.patch("server.app.requests.post", side_effect=fake_post):
+            snap = c2.snapshot()
+        self.assertTrue(snap["persistent"])
+        self.assertTrue(snap["synced"])
+        self.assertEqual(snap["endpoints"]["/v1/course"]["count"], 2)
+        self.assertEqual(snap["top_courses"][0]["loads"], 2)
+        self.assertEqual(snap["unique_courses_loaded"], 1)
+        self.assertEqual(len(snap["daily"]), 1)
+
     def test_search_candidates_avoid_duplicate_golf_and_clean_addresses(self):
         c1 = CourseService._search_candidates("Holly Hills Municipal Golf Course")
         self.assertEqual(c1[0], "Holly Hills Municipal Golf Course")

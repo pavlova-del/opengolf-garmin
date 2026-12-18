@@ -19,6 +19,8 @@ Production (WSGI):
   gunicorn -w 4 -b 0.0.0.0:8080 server.app:wsgi_app
 """
 import argparse
+import atexit
+import copy
 import hashlib
 import json
 import math
@@ -39,8 +41,15 @@ if ROOT_DIR not in sys.path:
     sys.path.insert(0, ROOT_DIR)
 
 import extract_course  # noqa: E402
+from server.stats_store import (  # noqa: E402
+    empty_raw_stats,
+    format_stats_snapshot,
+    is_empty_delta,
+    merge_stats_delta,
+    record_event_into,
+)
 
-SERVICE_VERSION = "3.1.0"
+SERVICE_VERSION = "3.1.1"
 OSM_ID_RE = re.compile(r"^(way|relation)/(\d{1,12})$")
 NOMINATIM_URL = "https://nominatim.openstreetmap.org/search"
 OVERPASS_MIRRORS = [
@@ -57,6 +66,10 @@ RATE_LIMIT_PER_MIN = int(os.environ.get("OPENGOLF_RATE_LIMIT", "120"))
 STATS_TOKEN = os.environ.get("OPENGOLF_STATS_TOKEN", "").strip()
 AI_EXTRACTOR_URL = os.environ.get("OPENGOLF_AI_URL", "").strip()
 AI_EXTRACTOR_TOKEN = os.environ.get("OPENGOLF_AI_TOKEN", "").strip()
+STATS_SYNC_URL = os.environ.get("OPENGOLF_STATS_SYNC_URL", "").strip()
+if not STATS_SYNC_URL and "golfextractorservice-extract" in AI_EXTRACTOR_URL:
+    STATS_SYNC_URL = AI_EXTRACTOR_URL.replace("golfextractorservice-extract", "statsservice-sync")
+STATS_SYNC_TOKEN = os.environ.get("OPENGOLF_STATS_SYNC_TOKEN", "").strip() or AI_EXTRACTOR_TOKEN
 
 
 def classify_client(user_agent: str) -> str:
@@ -82,106 +95,97 @@ def classify_client(user_agent: str) -> str:
 
 
 class StatsCollector:
-    """Thread-safe in-memory operational telemetry (zero IPs, GPS, or user IDs)."""
+    """Thread-safe operational telemetry with optional persistent Modal Volume sync.
 
-    def __init__(self, max_courses: int = 200, max_issues: int = 25):
+    Zero IPs, GPS coordinates, or user identifiers are ever stored.
+    """
+
+    def __init__(self, sync_url: str = "", sync_token: str = "", flush_interval_s: float = 25.0):
         self._lock = threading.Lock()
+        self._flush_lock = threading.Lock()
         self._started = time.time()
-        self._max_courses = max_courses
-        self._endpoints = {}
-        self._clients = defaultdict(int)
-        self._hole_sources = defaultdict(int)
-        self._courses = {}
-        self._issues = deque(maxlen=max_issues)
-        self._zero_result_searches = 0
+        self._sync_url = (sync_url or "").strip()
+        self._sync_token = (sync_token or "").strip()
+        self._flush_interval_s = flush_interval_s
+        self._persisted = empty_raw_stats(self._started)
+        self._pending = empty_raw_stats(self._started)
+        self._hydrated = not bool(self._sync_url)
+        self._timer = None
 
     def record(self, path: str, status: int, elapsed_ms: int, client_family: str, diag: dict, payload: dict):
         if path in ("/", "/health", "/v1/stats"):
             return
+        schedule_timer = False
         with self._lock:
-            ep = self._endpoints.setdefault(path, {
-                "count": 0, "errors": 0, "cache_hits": 0,
-                "total_ms": 0, "max_ms": 0, "statuses": defaultdict(int),
-            })
-            ep["count"] += 1
-            ep["total_ms"] += elapsed_ms
-            if elapsed_ms > ep["max_ms"]:
-                ep["max_ms"] = elapsed_ms
-            if status >= 400:
-                ep["errors"] += 1
-            if diag.get("cache") == "hit":
-                ep["cache_hits"] += 1
-            ep["statuses"][str(status)] += 1
-            self._clients[client_family] += 1
+            record_event_into(self._pending, path, status, elapsed_ms, client_family, diag, payload)
+            if self._sync_url and self._timer is None:
+                self._timer = threading.Timer(self._flush_interval_s, self._timer_flush)
+                self._timer.daemon = True
+                schedule_timer = True
+                timer = self._timer
+        if schedule_timer:
+            timer.start()
 
-            if path == "/v1/search" and status == 200:
-                courses = payload.get("courses")
-                if isinstance(courses, list) and len(courses) == 0:
-                    self._zero_result_searches += 1
+    def _timer_flush(self):
+        with self._lock:
+            self._timer = None
+        self.flush(timeout_s=10.0)
 
-            if path == "/v1/course":
-                hsrc = diag.get("hole_src")
-                if hsrc:
-                    self._hole_sources[hsrc] += 1
-                if status == 200:
-                    cid = str(payload.get("id") or diag.get("id") or "")
-                    if cid:
-                        entry = self._courses.get(cid)
-                        if entry is None:
-                            if len(self._courses) >= self._max_courses:
-                                oldest = min(self._courses, key=lambda k: self._courses[k]["loads"])
-                                self._courses.pop(oldest, None)
-                            entry = {
-                                "id": cid,
-                                "name": str(payload.get("name") or "")[:48],
-                                "holes": len(payload.get("holes") or []),
-                                "maps": int(diag.get("maps_count", 0)),
-                                "hole_src": hsrc or "unknown",
-                                "loads": 0,
-                            }
-                            self._courses[cid] = entry
-                        entry["loads"] += 1
+    def flush(self, timeout_s: float = 10.0) -> bool:
+        """Atomically send pending delta to Modal StatsService and update persisted snapshot."""
+        if not self._sync_url:
+            return False
+        with self._flush_lock:
+            with self._lock:
+                has_pending = not is_empty_delta(self._pending)
+                if not has_pending and self._hydrated:
+                    return True
+                batch = self._pending
+                self._pending = empty_raw_stats()
 
-            if status >= 400:
-                self._issues.append({
-                    "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                    "path": path,
-                    "status": status,
-                    "ms": elapsed_ms,
-                    "id": diag.get("id"),
-                    "name": diag.get("course_name"),
-                    "feats": diag.get("feats"),
-                    "tags": diag.get("tag_summary"),
-                    "err": (payload.get("error") if isinstance(payload, dict) else None),
-                })
+            headers = {"User-Agent": USER_AGENT, "Content-Type": "application/json"}
+            if self._sync_token:
+                headers["Authorization"] = f"Bearer {self._sync_token}"
+            try:
+                r = requests.post(
+                    self._sync_url,
+                    json={"delta": batch if has_pending else None},
+                    headers=headers,
+                    timeout=timeout_s,
+                )
+                if r.status_code == 200:
+                    data = r.json()
+                    if isinstance(data, dict) and "endpoints" in data:
+                        with self._lock:
+                            self._persisted = data
+                            self._hydrated = True
+                        return True
+            except (requests.RequestException, ValueError):
+                pass
+
+            # Put unsent batch back into _pending so no stats are ever dropped on transient errors.
+            if has_pending:
+                with self._lock:
+                    merge_stats_delta(self._pending, batch)
+            return False
 
     def snapshot(self) -> dict:
+        if self._sync_url:
+            with self._lock:
+                need_sync = (not self._hydrated) or (not is_empty_delta(self._pending))
+            if need_sync:
+                self.flush(timeout_s=12.0)
         with self._lock:
-            endpoints_out = {}
-            for p, ep in self._endpoints.items():
-                cnt = ep["count"]
-                endpoints_out[p] = {
-                    "count": cnt,
-                    "errors": ep["errors"],
-                    "cache_hits": ep["cache_hits"],
-                    "cache_hit_pct": round(100.0 * ep["cache_hits"] / cnt, 1) if cnt else 0.0,
-                    "avg_ms": round(ep["total_ms"] / cnt) if cnt else 0,
-                    "max_ms": ep["max_ms"],
-                    "statuses": dict(ep["statuses"]),
-                }
-            top_courses = sorted(self._courses.values(), key=lambda c: c["loads"], reverse=True)[:30]
-            return {
-                "service": "opengolf-api",
-                "version": SERVICE_VERSION,
-                "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(self._started)),
-                "uptime_s": int(time.time() - self._started),
-                "endpoints": endpoints_out,
-                "clients": dict(self._clients),
-                "hole_sources": dict(self._hole_sources),
-                "zero_result_searches": self._zero_result_searches,
-                "top_courses": top_courses,
-                "recent_issues": list(self._issues),
-            }
+            combined = copy.deepcopy(self._persisted)
+            if not is_empty_delta(self._pending):
+                merge_stats_delta(combined, self._pending)
+            return format_stats_snapshot(
+                combined,
+                service_version=SERVICE_VERSION,
+                started_ts=self._started,
+                persistent=bool(self._sync_url),
+                synced=self._hydrated and is_empty_delta(self._pending),
+            )
 
 
 def overpass_fast(query: str, timeout_s: int = 18) -> list:
@@ -884,7 +888,9 @@ def dispatch(
 
 _default_service = CourseService()
 _default_limiter = RateLimiter(RATE_LIMIT_PER_MIN)
-_default_stats = StatsCollector()
+_default_stats = StatsCollector(sync_url=STATS_SYNC_URL, sync_token=STATS_SYNC_TOKEN)
+if STATS_SYNC_URL:
+    atexit.register(_default_stats.flush, 5.0)
 
 
 def format_request_log(
