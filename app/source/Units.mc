@@ -46,11 +46,6 @@ function isYards() as Boolean {
     return settings.distanceUnits == System.UNIT_STATUTE;
 }
 
-function isAutoAdvanceEnabled() as Boolean {
-    var v = $.getProp("autoAdvance", true);
-    return v instanceof Boolean ? v : true;
-}
-
 //! Convert metres to whole display units (metres or yards).
 function toDisplayDist(metres as Number?) as Number? {
     if (metres == null) {

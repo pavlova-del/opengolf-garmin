@@ -44,8 +44,8 @@ class GolfApp extends Application.AppBase {
         WatchUi.requestUpdate();
     }
 
-    //! Each GPS fix: remember latest coordinates, update the round, auto-select
-    //! cached course/hole at start, and advance once settled on the next tee.
+    //! Each GPS fix: remember latest coordinates, update the round, and auto-select
+    //! a cached course/hole on launch. Mid-round hole changes are always manual.
     (:typecheck(false))
     public function onPosition(info as Position.Info) as Void {
         lastQuality = info.accuracy;
@@ -70,12 +70,6 @@ class GolfApp extends Application.AppBase {
             $.toast(here);
         } else if (start != null) {
             $.toast("Hole " + round.course.holeNumber(start));
-        }
-        if (mainScreenShown) {
-            var done = round.checkAdvance();
-            if (done != null) {
-                $.onHoleAdvanced(round, done);
-            }
         }
         WatchUi.requestUpdate();
     }

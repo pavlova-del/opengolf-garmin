@@ -120,13 +120,10 @@ class DistanceDelegate extends WatchUi.BehaviorDelegate {
         return true;
     }
 
-    //! Every stroke, putts included. A stroke on another hole's tee moves you there first.
+    //! Count one stroke on the current hole, putts included.
     public function onSelect() as Boolean {
-        var done = _round.addStroke();
+        _round.addStroke();
         $.buzz(50, 120);
-        if (done != null) {
-            $.onHoleAdvanced(_round, done);
-        }
         WatchUi.requestUpdate();
         return true;
     }
@@ -145,9 +142,14 @@ class DistanceDelegate extends WatchUi.BehaviorDelegate {
 
 function showRoundMenu(round as Round) as Void {
     var holeNum = round.course.holeNumber(round.hole);
+    var nextIdx = (round.hole + 1) % round.course.count();
+    var nextNum = round.course.holeNumber(nextIdx);
     var menu = new WatchUi.Menu2({:title => "OpenGolf"});
     menu.addItem(new WatchUi.MenuItem("Resume", null, :resume, null));
     menu.addItem(new WatchUi.MenuItem("Score hole " + holeNum, null, :score, null));
+    if (round.course.count() > 1) {
+        menu.addItem(new WatchUi.MenuItem("Next hole", "Hole " + nextNum, :next_hole, null));
+    }
     var count = round.countOn(round.hole);
     if (count > 0) {
         menu.addItem(new WatchUi.MenuItem("Remove a stroke", "Counted " + count + " on this hole", :undo, null));
@@ -177,6 +179,10 @@ class RoundMenuDelegate extends WatchUi.Menu2InputDelegate {
         if (id == :score) {
             var view = new $.ScoreView(_round, _round.hole);
             WatchUi.switchToView(view, new $.ScoreDelegate(_round, view, _round.hole), WatchUi.SLIDE_LEFT);
+        } else if (id == :next_hole) {
+            _round.setHole(_round.hole + 1);
+            WatchUi.popView(WatchUi.SLIDE_DOWN);
+            $.toast("Hole " + _round.course.holeNumber(_round.hole));
         } else if (id == :undo) {
             _round.removeStroke();
             WatchUi.popView(WatchUi.SLIDE_DOWN);
@@ -255,17 +261,6 @@ class HoleMenuDelegate extends WatchUi.Menu2InputDelegate {
     public function onSelect(item as MenuItem) as Void {
         _round.setHole(item.getId() as Number);
         WatchUi.popView(WatchUi.SLIDE_RIGHT);
-    }
-}
-
-//! You've moved on to another hole: buzz, and ask for the finished hole's score if it's missing.
-function onHoleAdvanced(round as Round, done as Number) as Void {
-    $.buzz(60, 300);
-    if (round.scores[done] == null) {
-        var view = new $.ScoreView(round, done);
-        WatchUi.pushView(view, new $.ScoreDelegate(round, view, done), WatchUi.SLIDE_LEFT);
-    } else {
-        $.toast("Hole " + round.course.holeNumber(round.hole));
     }
 }
 

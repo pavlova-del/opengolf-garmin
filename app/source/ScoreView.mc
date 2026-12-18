@@ -182,6 +182,10 @@ class ScoreDelegate extends WatchUi.BehaviorDelegate {
             // Every hole scored (whichever you started on): offer to finish.
             if (_round.allScored()) {
                 $.showFinishMenu(_round);
+            } else if (_hole == _round.hole && _round.course.count() > 1) {
+                // Move on to the next hole once you finish scoring the current one.
+                _round.setHole(_hole + 1);
+                $.toast("Hole " + _round.course.holeNumber(_round.hole));
             }
         }
         return true;

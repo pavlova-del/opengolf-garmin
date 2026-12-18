@@ -7,8 +7,6 @@
         <string id="UnitsAuto">Watch Default</string>
         <string id="UnitsMetres">Metres</string>
         <string id="UnitsYards">Yards</string>
-        <string id="AutoAdvanceTitle">Auto-Advance Hole</string>
-        <string id="AutoAdvancePrompt">Automatically move to the next hole when walking onto its tee</string>
         <string id="CourseQueryTitle">Course Search</string>
         <string id="CourseQueryPrompt">Enter any golf course name (e.g. Pebble Beach), save, then choose "Search Settings" on the watch</string>
         <string id="ApiUrlTitle">Course Map Server URL (Optional)</string>

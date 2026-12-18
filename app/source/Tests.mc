@@ -135,32 +135,6 @@ function testPos(e6 as Array<Number>, north as Float) as Array<Double> {
 }
 
 (:test)
-function testAutoAdvance(logger as Logger) as Boolean {
-    var a = new $.AdvanceDetector();
-    for (var i = 0; i < 30; i++) {
-        if (a.update(300, 10)) {
-            logger.error("advanced without visiting the green");
-            return false;
-        }
-    }
-    a.update(30, 60);
-    for (var i = 0; i < 7; i++) {
-        if (a.update(45, 28)) {
-            logger.error("advanced too early");
-            return false;
-        }
-    }
-    a.update(45, 40);
-    for (var i = 0; i < 7; i++) {
-        if (a.update(45, 28)) {
-            logger.error("count didn't reset");
-            return false;
-        }
-    }
-    return a.update(45, 28);
-}
-
-(:test)
 function testAutoStrokes(logger as Logger) as Boolean {
     return $.autoStrokes(5, 0) == 5 && $.autoStrokes(5, 1) == 6
         && $.autoStrokes(0, 0) == 1 && $.autoStrokes(14, 3) == 15;
@@ -308,18 +282,17 @@ function testCourseSwitchingAndStrokeCounting(logger as Logger) as Boolean {
     var kept = again.countOn(0) == 3 && again.hole == 0;
     again.finish(false);
 
-    // After visiting green, stroke on next hole's tee advances to that hole.
+    // Walking onto another hole's tee and counting a stroke must NOT auto-jump holes.
     round = new $.Round(c2);
     round.pos = $.testPos(green, 0.0);
     round.addStroke();
-    round.checkAdvance();
     var tee2 = round.course.point(1, "tee") as Array<Number>;
     round.pos = [tee2[0] * E6_TO_RAD, tee2[1] * E6_TO_RAD] as Array<Double>;
-    var done = round.addStroke();
-    var moved = done == 0 && round.hole == 1 && round.countOn(1) == 1 && round.countOn(0) == 1;
+    round.addStroke();
+    var stayed = round.hole == 0 && round.countOn(0) == 2 && round.countOn(1) == 0;
     round.finish(false);
 
-    return switched && countedOk && kept && moved;
+    return switched && countedOk && kept && stayed;
 }
 
 (:test)

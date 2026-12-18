@@ -36,7 +36,6 @@ class Round {
     public var lastShotHole as Number = -1;
     //! Strokes counted with START on each hole, putts included.
     private var _counts as Array<Number>;
-    private var _advance as AdvanceDetector;
 
     private var _session as ActivityRecording.Session?;
     private var _lapFields as Array<FitContributor.Field> = [];
@@ -48,7 +47,6 @@ class Round {
 
     public function initialize(c as Course) {
         course = c;
-        _advance = new $.AdvanceDetector();
         _counts = zeros(c.count());
         var saved = Storage.getValue("scores");
         var savedCourse = Storage.getValue("courseId");
@@ -76,7 +74,6 @@ class Round {
         hole = 0;
         lastShotPos = null;
         lastShotHole = -1;
-        _advance.reset();
         _located = false;
         CourseStore.setActiveCourseId(course.id);
         persist();
@@ -107,20 +104,9 @@ class Round {
         return _counts[i];
     }
 
-    //! START: one more stroke. If you've finished this hole and are standing on
-    //! another unplayed hole's tee, that's your tee shot there, so move to that
-    //! hole first. Returns the hole just finished when that happens, else null.
-    public function addStroke() as Number? {
-        var done = null;
+    //! START: count one more stroke on the current hole.
+    public function addStroke() as Void {
         var p = pos;
-        var next = nextTee();
-        if (p != null && next != null && (_advance.reached || scores[hole] != null)) {
-            var toGreen = $.distanceTo(p, course.point(hole, "m"));
-            if (next[1] <= STROKE_ADVANCE_M && (toGreen == null || next[1] < toGreen)) {
-                done = hole;
-                setHole(next[0]);
-            }
-        }
         _counts[hole] += 1;
         if (p != null) {
             lastShotPos = [p[0], p[1]] as Array<Double>;
@@ -128,7 +114,6 @@ class Round {
         }
         setStrokeFields(course.holeNumber(hole), _counts[hole], 0);
         persist();
-        return done;
     }
 
     //! Live metres walked from the most recent stroke on the current hole, or null.
@@ -151,25 +136,6 @@ class Round {
             }
             persist();
         }
-    }
-
-    //! The nearest teeing strip of a hole you haven't played yet: [hole, metres], or null.
-    private function nextTee() as [Number, Number]? {
-        var p = pos;
-        if (p == null) {
-            return null;
-        }
-        var best = null;
-        for (var i = 0; i < course.count(); i++) {
-            if (i == hole || scores[i] != null || _counts[i] > 0) {
-                continue;
-            }
-            var d = course.teeStripDistance(p, i);
-            if (d != null && (best == null || d < best[1])) {
-                best = [i, d];
-            }
-        }
-        return best;
     }
 
     public function onPosition(info as Position.Info) as Void {
@@ -290,40 +256,10 @@ class Round {
             lastShotPos = null;
             lastShotHole = -1;
         }
-        _advance.reset();
         persist();
     }
 
-    //! Call on each GPS fix. Once you've finished this hole (been to its green, or
-    //! scored it) and settled on the tee of a hole you haven't played, move there.
-    //! Any unplayed hole counts, not just the next number, so playing out of order
-    //! works. Returns the hole just finished, or null.
-    public function checkAdvance() as Number? {
-        if (!$.isAutoAdvanceEnabled()) {
-            return null;
-        }
-        var p = pos;
-        var next = nextTee();
-        if (p == null || finished || next == null) {
-            return null;
-        }
-        var toGreen = $.distanceTo(p, course.point(hole, "m"));
-        if (toGreen == null) {
-            return null;
-        }
-        if (scores[hole] != null) {
-            _advance.reached = true;
-        }
-        if (!_advance.update(toGreen, next[1])) {
-            return null;
-        }
-        var done = hole;
-        setHole(next[0]);
-        return done;
-    }
-
-    //! Store a hole's score and write its FIT lap the first time. You stay on the
-    //! hole: walking onto the next tee (or your first stroke there) moves you on.
+    //! Store a hole's score and write its FIT lap the first time.
     public function saveHole(i as Number, entry as Array<Number>) as Void {
         var isNew = scores[i] == null;
         scores[i] = entry;
@@ -461,8 +397,6 @@ class Round {
 
 //! Closer than this to a hole's tee or green counts as being on it.
 const NEAR_HOLE_M = 150;
-//! A stroke this close to an unplayed hole's teeing strip is its tee shot.
-const STROKE_ADVANCE_M = 40;
 
 function zeros(n as Number) as Array<Number> {
     var out = new [n] as Array<Number>;
