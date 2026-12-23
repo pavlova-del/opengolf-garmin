@@ -34,6 +34,7 @@ OSM_API = "https://api.openstreetmap.org/api/0.6/map.json"
 HEADERS = {"User-Agent": "OpenGolf-Extractor/3.0"}
 GREEN_MATCH_M = 15      # max distance from hole-line end to a green's edge
 REVERSE_START_M = 10    # a line starting this close to a green is drawn backwards
+REROUTE_MIN_SAVING_M = 100  # walking a reversal must save before we distrust a greenless line
 APPROACH_MIN_M = 30     # approach point must be at least this far from green
 TEE_STRIP_M = lambda length: min(100, 0.35 * length)  # teeing strip along the hole line
 
@@ -729,6 +730,41 @@ def _line_in_boundary(line, bpolys) -> bool:
     return False
 
 
+def backwards_by_routing(lines, trusted):
+    """Hole numbers whose lines look drawn green -> tee, judged by the walk
+    between holes: each tee is normally close to the previous green.
+
+    `lines` maps hole number -> line and `trusted` holds the numbers whose
+    direction is already known. A line is only called backwards if reversing
+    it saves at least REROUTE_MIN_SAVING_M of walking."""
+    out = set()
+    run = []
+
+    def solve():
+        # Cheapest walk through the run, with each hole as drawn (0) or reversed (1).
+        best = {0: (0.0, ()), 1: (REROUTE_MIN_SAVING_M, (run[0],))}
+        if run[0] in trusted:
+            del best[1]
+        for prev, n in zip(run, run[1:]):
+            a, b = lines[prev], lines[n]
+            step = {}
+            for rev in ((0,) if n in trusted else (0, 1)):
+                tee = b[-1] if rev else b[0]
+                cost, flips = min((c + dist(a[0] if r else a[-1], tee), f) for r, (c, f) in best.items())
+                step[rev] = (cost + REROUTE_MIN_SAVING_M, flips + (n,)) if rev else (cost, flips)
+            best = step
+        out.update(min(best.values())[1])
+
+    for n in sorted(lines):
+        if run and n != run[-1] + 1:
+            solve()
+            run = []
+        run.append(n)
+    if run:
+        solve()
+    return out
+
+
 def build(course, feats):
     b = course["bounds"]
     P = Proj((b["minlat"] + b["maxlat"]) / 2, (b["minlon"] + b["maxlon"]) / 2)
@@ -760,17 +796,26 @@ def build(course, feats):
         best = min(((gap(p, g["rings"]), g) for g in greens), key=lambda x: x[0], default=None)
         return best if best and best[0] <= GREEN_MATCH_M else None
 
-    def add_hole_line(n, par, hcp, line):
+    def on_tee(p):
+        return any(inside(p, r) for tee in tees for r in tee["rings"])
+
+    def drawn_backwards(line):
+        """True/False when mapped greens or tees settle it, None when they don't."""
+        if nearest_green(line[-1]):
+            return False
+        start = nearest_green(line[0])
+        if start and start[0] <= REVERSE_START_M:
+            return True
+        tee_first, tee_last = on_tee(line[0]), on_tee(line[-1])
+        return tee_last if tee_first != tee_last else None
+
+    def add_hole_line(n, par, hcp, line, backwards=None):
         length = sum(dist(a, c) for a, c in zip(line, line[1:]))
         # Some mappers draw holes green -> tee; the line must run tee -> green.
+        if drawn_backwards(line) if backwards is None else backwards:
+            line = line[::-1]
+            flipped.append(n)
         match = nearest_green(line[-1])
-        if not match:
-            end_on_tee = any(inside(line[-1], r) for tee in tees for r in tee["rings"])
-            start = nearest_green(line[0])
-            if end_on_tee or (start and start[0] <= REVERSE_START_M):
-                line = line[::-1]
-                match = nearest_green(line[-1])
-                flipped.append(n)
 
         end = line[-1]
         rec = {"n": n, "par": par, "hcp": hcp, "len": round(length), "tee": ll6(line[0])}
@@ -788,6 +833,10 @@ def build(course, feats):
             if f_pt:
                 rec["f"], rec["b"] = ll6(f_pt), ll6(b_pt)
             played.append((rec, line, g))
+        else:
+            # No green mapped here, but hole lines end on the green by OSM convention.
+            # That is good enough for a middle distance, not for a front or back.
+            rec["m"] = ll6(end)
         holes.append(rec)
         report.append((n, par, hcp, round(length), match[0] if match else None,
                        (dist(f_pt, b_pt) if "f" in rec else None)))
@@ -819,8 +868,19 @@ def build(course, feats):
         if inside_unnumbered:
             unnumbered_ways = inside_unnumbered
 
+    # Without greens or tees to go by, use the routing to spot lines drawn backwards.
+    # Repeated numbers (27-hole clubs) have no single route, so leave those as drawn.
+    ref_counts = Counter(w[0] for w in numbered_ways)
+    route, known = {}, {}
+    for n, _, _, line in numbered_ways:
+        if ref_counts[n] == 1:
+            backwards = drawn_backwards(line)
+            route[n] = line[::-1] if backwards else line
+            if backwards is not None:
+                known[n] = backwards
+    rerouted = backwards_by_routing(route, known)
     for n, par, hcp, line in numbered_ways:
-        add_hole_line(n, par, hcp, line)
+        add_hole_line(n, par, hcp, line, True if n in rerouted else known.get(n))
 
     # Fallback 1: course has golf=hole ways but mapper omitted ref numbers.
     if not holes and unnumbered_ways:
@@ -995,7 +1055,7 @@ def main():
     nums = [r["n"] for r in holes]
     dupes = sorted({x for x in nums if nums.count(x) > 1})
     missing = sorted(set(range(1, 19)) - set(nums))
-    no_green = [r["n"] for r in holes if "m" not in r]
+    no_green = [r[0] for r in report if r[4] is None]
     no_par = [r["n"] for r in holes if r["par"] is None]
     # Stroke indexes run 1..18 once each, so a single gap can be filled in.
     used = {r["hcp"] for r in holes if r["hcp"] is not None}
@@ -1015,7 +1075,7 @@ def main():
     if dupes:
         problems.append(f"duplicate hole numbers {dupes} (multiple courses/tees?)")
     if no_green:
-        problems.append(f"no green within {GREEN_MATCH_M} m for holes {no_green}")
+        problems.append(f"no green within {GREEN_MATCH_M} m for holes {no_green} (using the end of the hole line)")
     if shared:
         problems.append(f"holes sharing one green {shared} (mis-drawn hole lines?)")
     if no_par:

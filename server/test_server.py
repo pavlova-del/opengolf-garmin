@@ -335,6 +335,64 @@ class CourseServerTests(unittest.TestCase):
         self.assertTrue(bundle["course"]["hasMaps"])
         self.assertIn("1", bundle["maps"])
 
+    @staticmethod
+    def _greenless_course(n_holes, backwards=(), refs=None):
+        """Holes ~330 m long running up and down side by side, with no greens or tees mapped."""
+        feats = []
+        for i in range(1, n_holes + 1):
+            lon = 151.0 + i * 0.0006
+            pts = [{"lat": -34.0000, "lon": lon}, {"lat": -33.9970, "lon": lon}]
+            if i % 2 == 0:
+                pts.reverse()
+            if i in backwards:
+                pts.reverse()
+            ref = str(refs[i - 1] if refs else i)
+            feats.append({"type": "way", "id": i, "tags": {"golf": "hole", "ref": ref}, "geometry": pts})
+        course = {
+            "type": "way", "id": 1, "tags": {"name": "Greenless"},
+            "bounds": {"minlat": -34.001, "minlon": 151.0, "maxlat": -33.996, "maxlon": 151.02},
+        }
+        return course, feats
+
+    def test_holes_without_greens_use_line_end_as_middle(self):
+        course, feats = self._greenless_course(9)
+        bundle = CourseService.build_bundle("way/1", course, feats)
+        holes = bundle["course"]["holes"]
+        self.assertEqual(len(holes), 9)
+        for h in holes:
+            up = h["n"] % 2 == 1
+            self.assertAlmostEqual(h["m"][0], -33997000 if up else -34000000, delta=3)
+            self.assertAlmostEqual(h["tee"][0], -34000000 if up else -33997000, delta=3)
+            # The green's size is unknown, so no made-up front/back or map.
+            self.assertNotIn("f", h)
+            self.assertNotIn("b", h)
+        self.assertFalse(bundle["course"]["hasMaps"])
+
+    def test_greenless_holes_drawn_backwards_are_reversed_by_routing(self):
+        expected = CourseService.build_bundle("way/1", *self._greenless_course(9))["course"]["holes"]
+        for backwards in ((1,), (5,), (9,), (3, 4), (2, 6, 8)):
+            with self.subTest(backwards=backwards):
+                got = CourseService.build_bundle("way/1", *self._greenless_course(9, backwards))["course"]["holes"]
+                self.assertEqual([(h["tee"], h["m"]) for h in got], [(h["tee"], h["m"]) for h in expected])
+
+    def test_greenless_hole_ending_on_the_next_tee_is_not_reversed(self):
+        course, feats = self._greenless_course(3)
+        expected = CourseService.build_bundle("way/1", course, feats)["course"]["holes"]
+        for i, pt in enumerate(feats[1]["geometry"]):  # tee boxes under both ends of hole 2
+            box = [(-1, -1), (-1, 1), (1, 1), (1, -1), (-1, -1)]
+            feats.append({
+                "type": "way", "id": 100 + i, "tags": {"golf": "tee"},
+                "geometry": [{"lat": pt["lat"] + y * 5e-5, "lon": pt["lon"] + x * 5e-5} for y, x in box],
+            })
+        got = CourseService.build_bundle("way/1", course, feats)["course"]["holes"]
+        self.assertEqual([h["m"] for h in got], [h["m"] for h in expected])
+
+    def test_repeated_hole_numbers_are_not_rerouted(self):
+        course, feats = self._greenless_course(4, backwards=(2,), refs=[1, 2, 2, 3])
+        holes = CourseService.build_bundle("way/1", course, feats)["course"]["holes"]
+        h2 = next(h for h in holes if h["n"] == 2)
+        self.assertAlmostEqual(h2["tee"][0], -34000000, delta=3)  # left as drawn
+
     def test_build_bundle_and_http_endpoints_from_real_osm_fixture(self):
         if not os.path.exists(BURNS_RAW):
             self.skipTest("burns_raw.json fixture not present")
