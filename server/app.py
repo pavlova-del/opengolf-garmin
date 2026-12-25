@@ -42,6 +42,7 @@ if ROOT_DIR not in sys.path:
     sys.path.insert(0, ROOT_DIR)
 
 import extract_course  # noqa: E402
+from server import paid_courses  # noqa: E402
 from server.garmin_models import MODEL_NAMES  # noqa: E402
 from server.stats_store import (  # noqa: E402
     empty_raw_stats,
@@ -264,11 +265,14 @@ class CourseService:
         course_ttl_s: int = COURSE_TTL_S,
         ai_url: str = None,
         ai_token: str = None,
+        paid: paid_courses.PaidCourses = None,
     ):
         self.cache_dir = cache_dir
         self.course_ttl_s = course_ttl_s
         self.ai_url = AI_EXTRACTOR_URL if ai_url is None else ai_url.strip()
         self.ai_token = AI_EXTRACTOR_TOKEN if ai_token is None else ai_token.strip()
+        self.paid = paid
+        self.paid_limit = paid_courses.PersonLimit()
         self.query_cache = TTLCache()
         self._build_locks = defaultdict(threading.Lock)
         self._locks_guard = threading.Lock()
@@ -593,7 +597,10 @@ class CourseService:
             try:
                 bundle = self.build_bundle(osm_id, course, feats, diag=diag)
             except LookupError:
-                bundle = self._try_ai_fallback(osm_id, course, diag=diag)
+                # Paid data first: its holes are numbered, which the AI extractor's aren't.
+                bundle = self.paid.get_bundle(osm_id, course, diag=diag) if self.paid else None
+                if bundle is None:
+                    bundle = self._try_ai_fallback(osm_id, course, diag=diag)
                 if bundle is None:
                     raise
             if diag is not None:
@@ -872,7 +879,10 @@ def dispatch(
         if path == "/v1/course":
             osm_id = param("id").strip()
             bundle = service.get_course_bundle(osm_id, diag=diag)
-            return 200, bundle["course"], 3600
+            bought = (bundle.get("_meta") or {}).get("hole_src") in paid_courses.VENDORS
+            if bought and not service.paid_limit.allow(client_ip, osm_id):
+                return 429, {"error": "Daily limit for this course data reached"}, 0
+            return 200, bundle["course"], 0 if bought else 3600
 
         if path == "/v1/hole":
             osm_id = param("id").strip()
@@ -896,7 +906,9 @@ def dispatch(
         return 502, {"error": f"Upstream data error: {ex.__class__.__name__}"}, 0
 
 
-_default_service = CourseService()
+_default_service = CourseService(
+    paid=paid_courses.from_env(os.environ, AI_EXTRACTOR_URL, AI_EXTRACTOR_TOKEN, USER_AGENT),
+)
 _default_limiter = RateLimiter(RATE_LIMIT_PER_MIN)
 _default_stats = StatsCollector(sync_url=STATS_SYNC_URL, sync_token=STATS_SYNC_TOKEN)
 if STATS_SYNC_URL:
@@ -958,6 +970,8 @@ def format_request_log(
             parts.append(f"maps={nm}/{nh}" if nm is not None else f"maps={bool(payload.get('hasMaps'))}")
         if diag.get("hole_src"):
             parts.append(f"hole_src={diag['hole_src']}")
+        if diag.get("paid"):
+            parts.append(f"paid={diag['paid']}")
         if diag.get("cache") == "miss":
             timing = []
             if "lookup_ms" in diag:

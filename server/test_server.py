@@ -298,6 +298,191 @@ class CourseServerTests(unittest.TestCase):
             users = stats_store.format_users(raw, now_ts=11 * 86400)["drp"]
         self.assertEqual((users["total"], users["today"], users["full"]), (2, 1, True))
 
+    # Made-up course and numbers: bought data must never be committed to this public repo.
+    PAID_OSM = {
+        "tags": {"name": "Sample Creek Golf Club"},
+        "bounds": {"minlat": 10.0, "minlon": 20.0, "maxlat": 10.02, "maxlon": 20.02},
+        "boundary": {"type": "Polygon", "coordinates": [[[20, 10], [20.02, 10], [20.02, 10.02], [20, 10.02], [20, 10]]]},
+    }
+
+    @staticmethod
+    def _gd_club(cid="full", name="Sample Creek", km=0.4, greens=18):
+        return {"distance_km": km, "club": {"name": name, "courses": [
+            {"id": cid, "course_name": name, "holes_count": 18, "greens_count": greens}]}}
+
+    @classmethod
+    def _gd_reply(cls, path, clubs, shift):
+        if path == "/clubs":
+            return {"data": clubs}
+        if path.endswith("/greens"):
+            greens = [{"hole": n, "lat": 10.001 + n * 0.001 + shift, "lon": 20.01} for n in range(1, 18)]
+            return {"greens": greens + [{"hole": 18, "lat": None, "lon": None}]}
+        return {"holes_count": 18, "par_men": [4] * 17 + [5], "index_men": list(range(1, 19)),
+                "tees": [{"distances_m": None}, {"distances_m": [300] * 18}, {"distances_m": [366] * 18}]}
+
+    @staticmethod
+    def _ga_reply(path, clubs, shift):
+        if path == "/courses":
+            base = {"clubName": "Sample Creek", "distance": 0.4, "numHoles": 18, "hasGPS": 1}
+            return {"apiRequestsLeft": "40", "courses": [
+                {**base, "courseID": "short", "courseName": "JC", "numCoordinates": 54, "timestampUpdated": "9"},
+                {**base, "courseID": "full", "courseName": "18-hole course", "numCoordinates": 90, "timestampUpdated": "1"}]}
+        if path.startswith("/coordinates/"):
+            pts = [{"poi": poi, "location": loc, "hole": n, "latitude": 10.001 + n * 0.001, "longitude": lon}
+                   for n in range(1, 19)
+                   for poi, loc, lon in ((1, 1, 20.0099), (1, 2, 20.01), (1, 3, 20.0101), (12, 2, 20.007), (11, 2, 20.0072))]
+            return {"apiRequestsLeft": "39", "coordinates": pts}
+        return {"apiRequestsLeft": "38", "numHoles": "18", "measure": "y", "parsMen": [4] * 18,
+                "indexesMen": list(range(1, 19)), "tees": [{f"length{n}": 400 for n in range(1, 19)}]}
+
+    def _paid_service(self, store, clubs=None, shift=0.0, vendor="GolfData", fail=(), left="50", **kw):
+        from server import paid_courses
+
+        kind = getattr(paid_courses, vendor)
+        reply = self._gd_reply if vendor == "GolfData" else self._ga_reply
+        calls = []
+
+        def fake_get(url, params=None, headers=None, **rest):
+            path = url.replace(kind.url, "")
+            calls.append(path)
+            self.assertFalse(rest.get("allow_redirects", True))
+            bad = path in fail
+            resp = mock.Mock(status_code=500 if bad else 200, headers={"X-Quota-Remaining": left})
+            resp.json.return_value = reply(path, clubs or [self._gd_club()], shift)
+            return resp
+
+        paid = paid_courses.PaidCourses(kind("secret-key", "test"), store, **kw)
+        svc = CourseService(cache_dir=tempfile.mkdtemp(dir=self.tmp.name), ai_url="", paid=paid)
+        svc._fetch_osm_course = lambda *a, **k: (dict(self.PAID_OSM), [])
+        return svc, calls, mock.patch("server.paid_courses.requests.get", side_effect=fake_get)
+
+    def _load(self, svc, patched, osm_id="way/1", who="127.0.0.1"):
+        diag = {}
+        with patched:
+            status, payload, age = dispatch(svc, self.limiter, "/v1/course", {"id": [osm_id]}, who, diag=diag)
+        return status, payload, diag, age
+
+    def _store(self, name="paid"):
+        from server.paid_courses import DirStore
+
+        return DirStore(os.path.join(self.tmp.name, name))
+
+    def test_paid_course_is_bought_once_and_kept(self):
+        store = self._store()
+        svc, calls, patched = self._paid_service(store)
+        status, course, diag, age = self._load(svc, patched)
+        self.assertEqual((status, diag["paid"], diag["hole_src"], age), (200, "bought", "golfdata", 0))
+        self.assertEqual(calls, ["/clubs", "/courses/full/greens", "/courses/full"])
+        self.assertEqual((course["name"], course["src"], course["hasMaps"]), ("Sample Creek Golf Club", "golfdata.io", False))
+        self.assertEqual(course["holes"][1], {"n": 2, "par": 4, "len": 366, "hcp": 2, "m": [10003000, 20010000]})
+        # A hole whose green isn't known stays on the card, without distances.
+        self.assertEqual(course["holes"][17], {"n": 18, "par": 5, "len": 366, "hcp": 18})
+
+        # No tees, so hole 1 is said to start by the last greens (the 18th isn't known here).
+        self.assertEqual((course["holes"][0]["tee"], "tee2" in course["holes"][0]), ([10010000, 20010000], False))
+
+        # A restarted server with an empty cache finds it in the store and pays nothing.
+        svc, calls, patched = self._paid_service(store)
+        status, again, diag, _ = self._load(svc, patched)
+        self.assertEqual((status, again, diag["paid"], calls), (200, course, "saved", []))
+
+    def test_paid_misses_cost_little_and_are_remembered(self):
+        cases = {
+            "not listed": ([self._gd_club(name="Other Place", km=3.0)], 0.0, ["/clubs"]),
+            "no greens": ([self._gd_club(greens=0)], 0.0, ["/clubs"]),
+            "greens somewhere else": (None, 1.0, ["/clubs", "/courses/full/greens"]),
+        }
+        for label, (clubs, shift, expected) in cases.items():
+            store = self._store(label)
+            for want in (expected, []):
+                svc, calls, patched = self._paid_service(store, clubs, shift)
+                self.assertEqual((label, self._load(svc, patched)[0], calls), (label, 404, want))
+
+    def test_paid_course_finishes_a_half_bought_course(self):
+        store = self._store()
+        svc, _, patched = self._paid_service(store, fail=("/courses/full",))
+        self.assertEqual(self._load(svc, patched)[0], 404)
+        svc, calls, patched = self._paid_service(store)
+        self.assertEqual((self._load(svc, patched)[0], calls), (200, ["/courses/full"]))
+
+    def test_paid_buys_nothing_without_a_store_or_over_the_limit(self):
+        from server import paid_courses
+
+        class Down:
+            def get(self, osm_id):
+                raise paid_courses.StoreError("offline")
+
+        svc, calls, patched = self._paid_service(Down())
+        self.assertEqual((self._load(svc, patched)[0], calls), (404, []))
+
+        svc, calls, patched = self._paid_service(self._store("a"), max_new_per_day=1)
+        self.assertEqual([self._load(svc, patched, f"way/{n}")[0] for n in (1, 2)], [200, 404])
+        self.assertEqual(len(calls), 4)  # the second course got only the free search
+
+        svc, calls, patched = self._paid_service(self._store("b"), left="1")
+        self.assertEqual((self._load(svc, patched)[0], calls), (404, ["/clubs"]))
+
+    def test_paid_courses_cannot_be_copied_in_bulk(self):
+        svc, _, patched = self._paid_service(self._store(), max_new_per_day=99)
+        svc.paid_limit._most = 2
+        got = [self._load(svc, patched, f"way/{n}")[0] for n in (1, 2, 3, 1)]
+        self.assertEqual(got, [200, 200, 429, 200])
+        self.assertEqual(self._load(svc, patched, "way/3", who="10.0.0.9")[0], 200)
+
+    def test_paid_settings(self):
+        from server.paid_courses import from_env
+
+        ai = "https://w--app-golfextractorservice-extract.modal.run"
+        self.assertIsNone(from_env({}, ai, "t", "test"))
+        # Without permanent storage every restart would pay again.
+        self.assertIsNone(from_env({"OPENGOLF_GOLFDATA_KEY": "k"}, "", "", "test"))
+        # A golfapi.io key on its own doesn't switch golfapi.io on.
+        self.assertIsNone(from_env({"OPENGOLF_GOLFAPI_KEY": "k"}, ai, "t", "test"))
+        paid = from_env({"OPENGOLF_GOLFDATA_KEY": "k"}, ai, "t", "test")
+        self.assertEqual((paid.vendor.name, paid._store.url), ("golfdata", "https://w--app-paidcourses-sync.modal.run"))
+        paid = from_env({"OPENGOLF_GOLFAPI_KEY": "k", "OPENGOLF_PAID_PROVIDER": "golfapi"}, ai, "t", "test")
+        self.assertEqual(paid.vendor.name, "golfapi")
+
+    def test_paid_errors_never_show_the_key(self):
+        store = self._store()
+        svc, _, _ = self._paid_service(store)
+        boom = mock.patch("server.paid_courses.requests.get", side_effect=requests.ConnectionError("Bearer secret-key refused"))
+        with mock.patch("builtins.print") as out:
+            status, payload, _, _ = self._load(svc, boom)
+        self.assertEqual(status, 404)
+        self.assertNotIn("secret-key", json.dumps(payload) + str(out.call_args_list))
+        self.assertIsNone(store.get("way/1"))  # a failed call isn't recorded as "they don't have it"
+
+    def test_golfapi_still_works_when_switched_on(self):
+        store = self._store()
+        svc, calls, patched = self._paid_service(store, vendor="GolfApi")
+        status, course, diag, _ = self._load(svc, patched)
+        self.assertEqual((status, diag["paid"], calls), (200, "bought", ["/courses", "/coordinates/full", "/courses/full"]))
+        self.assertEqual(course["holes"][1], {
+            "n": 2, "par": 4, "len": 366, "hcp": 2, "tee": [10003000, 20007000], "tee2": [10003000, 20007200],
+            "f": [10003000, 20009900], "m": [10003000, 20010000], "b": [10003000, 20010100],
+        })
+        # Courses bought from one service aren't served once the other is in use.
+        svc, _, patched = self._paid_service(store)
+        self.assertEqual(self._load(svc, patched)[1]["src"], "golfdata.io")
+
+    def test_paid_picks_the_right_listing(self):
+        from server.paid_courses import pick_course
+
+        def listing(cid, club, km, course="18-hole course", greens=18):
+            return {"id": cid, "club": club, "course": course, "km": km, "holes": 18, "greens": greens,
+                    "has_tees": False, "updated": 0.0}
+
+        combos = [listing("aa", "Tan Son Nhat Golf Course", 0.1, "A + A"), listing("ab", "Tan Son Nhat Golf Course", 0.1, "A + B")]
+        self.assertEqual(pick_course("Sân golf Tân Sơn Nhất", combos)["id"], "ab")
+        self.assertEqual(pick_course("涛景高尔夫度假村", [listing("near", "Lakefront", 0.4)])["id"], "near")
+        self.assertIsNone(pick_course("涛景高尔夫度假村", [listing("far", "Lakefront", 1.4)]))
+        neighbours = [listing("other", "Palm Meadows", 0.3), listing("mine", "Meadow Park Golf Course", 1.2)]
+        self.assertEqual(pick_course("Meadow Park Golf Course", neighbours)["id"], "mine")
+        joined = [listing("other", "Closer Club", 0.1), listing("mine", "Magaliespark Country Club", 2.0)]
+        self.assertEqual(pick_course("Magalies Park", joined)["id"], "mine")
+        self.assertIsNone(pick_course("Sample Creek", [listing("few", "Sample Creek", 0.1, greens=9)]))
+
     def test_boundary_polygon_excludes_leaked_neighboring_course_holes(self):
         # Course polygon covers lon [145.040..145.046]; a neighboring course hole at lon 145.050
         # falls inside the padded rectangular bbox but outside the polygon and must be excluded.

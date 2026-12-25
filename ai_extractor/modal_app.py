@@ -35,6 +35,7 @@ CACHE_ROOT = "/cache"
 MODEL_PATH = f"{CACHE_ROOT}/models/golf_unet.pt"
 BUNDLE_DIR = f"{CACHE_ROOT}/bundles"
 STATS_PATH = f"{CACHE_ROOT}/stats.json"
+PAID_DIR = f"{CACHE_ROOT}/paid_courses"
 
 stats_image = (
     modal.Image.debian_slim(python_version="3.12")
@@ -220,3 +221,47 @@ class StatsService:
             await volume.commit.aio()
 
         return state
+
+
+@app.cls(
+    image=stats_image,
+    cpu=0.25,
+    memory=256,
+    scaledown_window=5,
+    timeout=30,
+    volumes={CACHE_ROOT: volume},
+    secrets=[modal.Secret.from_name("opengolf-ai-secret")],
+)
+class PaidCourses:
+    """Permanent home for courses bought by server/paid_courses.py, so each is only paid for once."""
+
+    @modal.fastapi_endpoint(method="POST", docs=False)
+    async def sync(self, request: Request):
+        # Bought data must never be readable by outsiders, so unlike the other endpoints a token is required.
+        expected = os.environ.get("OPENGOLF_AI_TOKEN", "").strip()
+        auth = request.headers.get("authorization", "")
+        supplied = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
+        if not expected or supplied != expected:
+            raise HTTPException(status_code=403, detail="Forbidden")
+        try:
+            body = await request.json()
+        except Exception:
+            raise HTTPException(status_code=400, detail="Invalid JSON body")
+        op, osm_id, record = body.get("op"), str(body.get("id") or ""), body.get("record")
+        if not osm_id or op not in ("get", "put") or (op == "put" and not isinstance(record, dict)):
+            raise HTTPException(status_code=400, detail="Expected {op: get|put, id, record}")
+
+        path = os.path.join(PAID_DIR, hashlib.sha256(osm_id.encode("utf-8")).hexdigest()[:24] + ".json")
+        await volume.reload.aio()
+        if op == "get":
+            if not os.path.exists(path):
+                return {"ok": True, "record": None}
+            with open(path, "r", encoding="utf-8") as fh:
+                return {"ok": True, "record": json.load(fh)}
+        os.makedirs(PAID_DIR, exist_ok=True)
+        tmp = f"{path}.{os.getpid()}.{time.monotonic_ns()}.tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(record, fh, separators=(",", ":"))
+        os.replace(tmp, path)
+        await volume.commit.aio()
+        return {"ok": True}
