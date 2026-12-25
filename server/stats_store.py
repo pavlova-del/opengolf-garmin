@@ -2,15 +2,40 @@
 Shared pure-Python stats aggregation, delta merging, and snapshot formatting.
 
 Used by both Render (server/app.py) and Modal (ai_extractor/modal_app.py) so
-stats persist across Render sleeps and redeploys with zero IPs, GPS coordinates,
-or user identifiers stored.
+stats persist across Render sleeps and redeploys. No IPs or GPS coordinates are stored.
+
+App user counts ("users") hold one random ID per watch, made up by the app itself, with
+the days it was opened, app version and watch model. The IDs never leave this store:
+/v1/stats shows totals only.
 """
 import copy
+import re
 import time
 
 MAX_PERSISTED_COURSES = 250
 MAX_PERSISTED_ISSUES = 50
 MAX_DAILY_DAYS = 90
+MAX_USERS_PER_APP = 20000
+USER_DAYS_KEPT = 30
+USER_APPS = {"drp": "Driving Range Pro"}
+
+_USER_ID_RE = re.compile(r"[0-9a-f]{16}")
+_VERSION_RE = re.compile(r"\d{1,3}(\.\d{1,3}){1,3}")
+_MODEL_RE = re.compile(r"[0-9A-Z-]{1,16}")
+
+
+def parse_ping(app: str, user_id: str, version: str, model: str) -> dict:
+    """Validate one "app opened today" ping; raises ValueError when it isn't one of ours."""
+    if app not in USER_APPS:
+        raise ValueError("Unknown app")
+    if not _USER_ID_RE.fullmatch(user_id):
+        raise ValueError("Invalid id")
+    return {
+        "app": app,
+        "id": user_id,
+        "v": version if _VERSION_RE.fullmatch(version) else "unknown",
+        "m": model if _MODEL_RE.fullmatch(model) else "unknown",
+    }
 
 
 def empty_raw_stats(now_ts: float = None) -> dict:
@@ -24,6 +49,7 @@ def empty_raw_stats(now_ts: float = None) -> dict:
         "courses": {},
         "daily": {},
         "recent_issues": [],
+        "users": {},
     }
 
 
@@ -63,6 +89,16 @@ def record_event_into(
         ep["cache_hits"] += 1
     st_key = str(status)
     ep["statuses"][st_key] = ep["statuses"].get(st_key, 0) + 1
+
+    # Pings come from other apps, so keep them out of the OpenGolf request totals below.
+    if path == "/v1/ping":
+        ping = diag.get("ping")
+        if status == 200 and ping:
+            day_no = int(ts // 86400)
+            _merge_user(raw, ping["app"], ping["id"], {
+                "first": day_no, "days": [day_no], "v": ping["v"], "m": ping["m"],
+            })
+        return
 
     raw["clients"][client_family] = raw["clients"].get(client_family, 0) + 1
 
@@ -133,6 +169,21 @@ def record_event_into(
     _trim_raw_stats(raw)
 
 
+def _merge_user(raw: dict, app: str, user_id: str, new: dict) -> None:
+    """Union one user's record into `raw`. Safe to repeat: a resent batch never counts twice."""
+    users = raw.setdefault("users", {}).setdefault(app, {})
+    old = users.get(user_id)
+    if old is None:
+        if len(users) < MAX_USERS_PER_APP:
+            users[user_id] = {**new, "days": list(new["days"])}
+        return
+    if max(new["days"]) >= max(old["days"]):
+        old["v"], old["m"] = new["v"], new["m"]
+    old["first"] = min(old["first"], new["first"])
+    days = sorted(set(old["days"]) | set(new["days"]))
+    old["days"] = [d for d in days if d > days[-1] - USER_DAYS_KEPT]
+
+
 def merge_stats_delta(base: dict, delta: dict) -> dict:
     """Merge `delta` raw stats into `base` (mutating and returning `base`)."""
     if not delta:
@@ -186,6 +237,10 @@ def merge_stats_delta(base: dict, delta: dict) -> dict:
         for field in ("requests", "nearby", "searches", "course_loads", "hole_maps", "errors"):
             brow[field] = int(brow.get(field, 0)) + int(drow.get(field, 0))
 
+    for app, users in (delta.get("users") or {}).items():
+        for uid, u in users.items():
+            _merge_user(base, app, uid, u)
+
     issues = delta.get("recent_issues") or []
     if issues:
         base["recent_issues"].extend(issues)
@@ -208,12 +263,50 @@ def _trim_raw_stats(raw: dict) -> None:
         raw["daily"] = {d: daily[d] for d in keep_days}
 
 
+def format_users(raw: dict, model_names: dict = None, now_ts: float = None) -> dict:
+    """Per-app user totals (days are UTC). Never includes the IDs themselves."""
+    today = int((time.time() if now_ts is None else now_ts) // 86400)
+    names = model_names or {}
+    out = {}
+    for app, users in (raw.get("users") or {}).items():
+        versions, models, daily = {}, {}, {}
+        for u in users.values():
+            versions[u["v"]] = versions.get(u["v"], 0) + 1
+            model = names.get(u["m"], u["m"])
+            models[model] = models.get(model, 0) + 1
+            for d in u["days"]:
+                if d > today - USER_DAYS_KEPT:
+                    row = daily.setdefault(d, {"active": 0, "new": 0})
+                    row["active"] += 1
+                    row["new"] += int(d == u["first"])
+
+        def active_since(days_back: int) -> int:
+            return sum(1 for u in users.values() if max(u["days"]) > today - days_back)
+
+        out[app] = {
+            "name": USER_APPS.get(app, app),
+            "total": len(users),
+            "today": active_since(1),
+            "last_7_days": active_since(7),
+            "last_30_days": active_since(30),
+            "full": len(users) >= MAX_USERS_PER_APP,
+            "daily": {
+                time.strftime("%Y-%m-%d", time.gmtime(d * 86400)): daily[d]
+                for d in sorted(daily, reverse=True)
+            },
+            "versions": dict(sorted(versions.items(), key=lambda kv: -kv[1])),
+            "models": dict(sorted(models.items(), key=lambda kv: -kv[1])),
+        }
+    return out
+
+
 def format_stats_snapshot(
     raw: dict,
     service_version: str,
     started_ts: float,
     persistent: bool,
     synced: bool,
+    model_names: dict = None,
 ) -> dict:
     """Format raw merged stats into the public /v1/stats JSON view."""
     endpoints_out = {}
@@ -254,4 +347,5 @@ def format_stats_snapshot(
         "daily": daily_ordered,
         "top_courses": top_courses,
         "recent_issues": list(raw.get("recent_issues") or []),
+        "users": format_users(raw, model_names),
     }

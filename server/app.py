@@ -11,6 +11,7 @@ Endpoints:
   GET /v1/search?q=<name>
   GET /v1/course?id=<way|relation>/<osm_id>
   GET /v1/hole?id=<way|relation>/<osm_id>&n=<hole_number>
+  GET /v1/ping?app=<app>&id=<random_id>&v=<version>&m=<part_number>  (anonymous daily user count)
 
 Run locally:
   python3 server/app.py --port 8080
@@ -41,15 +42,17 @@ if ROOT_DIR not in sys.path:
     sys.path.insert(0, ROOT_DIR)
 
 import extract_course  # noqa: E402
+from server.garmin_models import MODEL_NAMES  # noqa: E402
 from server.stats_store import (  # noqa: E402
     empty_raw_stats,
     format_stats_snapshot,
     is_empty_delta,
     merge_stats_delta,
+    parse_ping,
     record_event_into,
 )
 
-SERVICE_VERSION = "3.1.2"
+SERVICE_VERSION = "3.2.0"
 OSM_ID_RE = re.compile(r"^(way|relation)/(\d{1,12})$")
 NOMINATIM_URL = "https://nominatim.openstreetmap.org/search"
 OVERPASS_MIRRORS = [
@@ -97,7 +100,7 @@ def classify_client(user_agent: str) -> str:
 class StatsCollector:
     """Thread-safe operational telemetry with optional persistent Modal Volume sync.
 
-    Zero IPs, GPS coordinates, or user identifiers are ever stored.
+    No IPs or GPS coordinates are stored. App user counts use a random ID made up by the watch app.
     """
 
     def __init__(self, sync_url: str = "", sync_token: str = "", flush_interval_s: float = 25.0):
@@ -185,6 +188,7 @@ class StatsCollector:
                 started_ts=self._started,
                 persistent=bool(self._sync_url),
                 synced=self._hydrated and is_empty_delta(self._pending),
+                model_names=MODEL_NAMES,
             )
 
 
@@ -823,7 +827,7 @@ def dispatch(
             "ok": True,
             "service": "opengolf-api",
             "version": SERVICE_VERSION,
-            "endpoints": ["/health", "/v1/nearby", "/v1/search", "/v1/course", "/v1/hole", "/v1/stats"],
+            "endpoints": ["/health", "/v1/nearby", "/v1/search", "/v1/course", "/v1/hole", "/v1/ping", "/v1/stats"],
             "attribution": "Data (c) OpenStreetMap contributors (ODbL)",
         }, 0
 
@@ -845,6 +849,12 @@ def dispatch(
         return 429, {"error": "Rate limit exceeded"}, 0
 
     try:
+        if path == "/v1/ping":
+            ping = parse_ping(param("app"), param("id"), param("v"), param("m"))
+            if diag is not None:
+                diag["ping"] = ping
+            return 200, {"ok": True}, 0
+
         if path == "/v1/nearby":
             lat = float(param("lat"))
             lon = float(param("lon"))
@@ -961,6 +971,10 @@ def format_request_log(
                 parts.append("timing=" + "+".join(timing))
         if diag.get("tag_summary"):
             parts.append(f"tags({diag['tag_summary']})")
+    elif path == "/v1/ping" and diag.get("ping"):
+        # Never log the ID.
+        parts.append(f"app={diag['ping']['app']}")
+        parts.append(f"v={diag['ping']['v']}")
     elif path == "/v1/hole":
         osm_id = qval("id")[:32]
         n = qval("n")[:8]

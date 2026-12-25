@@ -231,6 +231,73 @@ class CourseServerTests(unittest.TestCase):
         self.assertEqual(snap["unique_courses_loaded"], 1)
         self.assertEqual(len(snap["daily"]), 1)
 
+    def test_ping_counts_each_watch_once_a_day(self):
+        from server.stats_store import (
+            empty_raw_stats, format_users, merge_stats_delta, record_event_into,
+        )
+
+        day0 = 20800 * 86400
+        a, b = "a" * 16, "b" * 16
+
+        def ping(raw, uid, day, version="1.0.0"):
+            diag = {}
+            q = {"app": ["drp"], "id": [uid], "v": [version], "m": ["006-B3992-00"]}
+            status, payload, _ = dispatch(self.service, self.limiter, "/v1/ping", q, "127.0.0.1", diag=diag)
+            self.assertEqual(status, 200)
+            record_event_into(raw, "/v1/ping", status, 1, "garmin", diag, payload, now_ts=day0 + day * 86400 + 60)
+
+        total = empty_raw_stats(day0)
+        del total["users"]  # stats saved before this feature existed
+        first, second = empty_raw_stats(day0), empty_raw_stats(day0)
+        ping(first, a, 0)
+        ping(first, a, 0)
+        ping(first, b, 0)
+        ping(second, a, 1, "1.1.0")
+        # Sent out of order, and one batch sent twice after a timeout.
+        for delta in (second, first, first):
+            merge_stats_delta(total, json.loads(json.dumps(delta)))
+
+        users = format_users(total, {"006-B3992-00": "Forerunner 255"}, now_ts=day0 + 86400 + 120)["drp"]
+        self.assertEqual((users["total"], users["today"], users["last_7_days"]), (2, 1, 2))
+        self.assertEqual(list(users["daily"].values()), [{"active": 1, "new": 0}, {"active": 2, "new": 2}])
+        self.assertEqual(users["versions"], {"1.0.0": 1, "1.1.0": 1})
+        self.assertEqual(users["models"], {"Forerunner 255": 2})
+
+        # Still counted in the total long after the per-day history is dropped.
+        later = format_users(total, now_ts=day0 + 200 * 86400)["drp"]
+        self.assertEqual((later["total"], later["last_30_days"], later["daily"]), (2, 0, {}))
+
+        # OpenGolf's own request totals are untouched.
+        self.assertEqual((total["daily"], total["clients"]), ({}, {}))
+
+    def test_ping_rejects_junk_and_never_shows_ids(self):
+        good = {"app": ["drp"], "id": ["0123456789abcdef"], "v": ["1.0.0"], "m": ["006-B3992-00"]}
+        for key, bad in (("app", "other"), ("id", ""), ("id", "bob@example.com"), ("id", "A" * 16), ("id", "a" * 16 + "\n")):
+            status, _, _ = dispatch(self.service, self.limiter, "/v1/ping", {**good, key: [bad]}, "127.0.0.1")
+            self.assertEqual(status, 400, (key, bad))
+
+        diag = {}
+        q = {**good, "v": ["<script>"], "m": ["x" * 99]}
+        status, payload, _ = dispatch(self.service, self.limiter, "/v1/ping", q, "127.0.0.1", diag=diag)
+        stats = StatsCollector()
+        stats.record("/v1/ping", status, 1, "garmin", diag, payload)
+        snap = json.dumps(stats.snapshot())
+        log = format_request_log("/v1/ping", q, status, payload, 1, diag=diag)
+        for text in (snap, log):
+            self.assertNotIn("0123456789abcdef", text)
+            self.assertNotIn("script", text)
+        self.assertIn('"unknown": 1', snap)
+
+    def test_user_list_is_capped_but_known_watches_still_count(self):
+        from server import stats_store
+
+        raw = stats_store.empty_raw_stats()
+        with mock.patch.object(stats_store, "MAX_USERS_PER_APP", 2):
+            for i, day in ((1, 10), (2, 10), (3, 10), (1, 11)):
+                stats_store._merge_user(raw, "drp", f"{i:016x}", {"first": day, "days": [day], "v": "1", "m": "m"})
+            users = stats_store.format_users(raw, now_ts=11 * 86400)["drp"]
+        self.assertEqual((users["total"], users["today"], users["full"]), (2, 1, True))
+
     def test_boundary_polygon_excludes_leaked_neighboring_course_holes(self):
         # Course polygon covers lon [145.040..145.046]; a neighboring course hole at lon 145.050
         # falls inside the padded rectangular bbox but outside the polygon and must be excluded.

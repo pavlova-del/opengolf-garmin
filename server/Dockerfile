@@ -7,6 +7,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 COPY extract_course.py ./extract_course.py
 COPY server/__init__.py ./server/__init__.py
 COPY server/stats_store.py ./server/stats_store.py
+COPY server/garmin_models.py ./server/garmin_models.py
 COPY server/app.py ./server/app.py
 
 RUN mkdir -p /tmp/opengolf-cache
