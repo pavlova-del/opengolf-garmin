@@ -1,5 +1,5 @@
 """
-Paid fallback for courses OpenStreetMap has no holes for.
+Paid fallback for courses OpenStreetMap has no holes for, or only a few of them.
 
 golfdata.io is the default: green middles and scorecards, 1 request each, searching is free.
 golfapi.io is kept but off unless OPENGOLF_PAID_PROVIDER=golfapi: it adds fronts, backs and tees.
@@ -26,6 +26,9 @@ NAMED_KM = 5.0          # a club with a matching name can be this far from the c
 UNNAMED_KM = 1.0        # without a matching name it has to be practically on top of it
 GREENS_SHARE = 0.75     # skip a course unless this share of its holes have a green
 INSIDE_SHARE = 0.7      # this share of greens must fall inside the OpenStreetMap outline
+FEW_HOLES = 9           # OpenStreetMap having fewer holes than this may mean a half-mapped course
+WORTH_IT = 2            # then the paid course replaces it if it has this many times the greens
+MIN_AREA_M2 = 150_000   # smaller outlines are short courses, or single holes drawn as a course
 MISS_TTL_S = 7 * 86400  # ask again after a week about a course they didn't have
 YARD_M = 0.9144
 
@@ -143,6 +146,19 @@ def inside_course(lat: float, lon: float, course: dict) -> bool:
         return any(_inside_ring(lon, lat, [p[:2] for p in poly[0]]) for poly in polys)
     b = course["bounds"]
     return b["minlat"] <= lat <= b["maxlat"] and b["minlon"] <= lon <= b["maxlon"]
+
+
+def may_be_partial(course: dict, osm_holes: int) -> bool:
+    """True when OpenStreetMap seems to have only some of a full-size course's holes."""
+    b = course.get("bounds")
+    if not b or osm_holes >= FEW_HOLES:
+        return False
+    k = math.cos(math.radians(b["minlat"]))
+    return (b["maxlat"] - b["minlat"]) * (b["maxlon"] - b["minlon"]) * k * 111_200 ** 2 >= MIN_AREA_M2
+
+
+def known_greens(bundle: dict) -> int:
+    return sum("m" in h for h in bundle["course"]["holes"])
 
 
 def _metres(a: list, b: list) -> float:
@@ -366,8 +382,11 @@ class PaidCourses:
             except StoreError as ex:
                 print(f"[{self.vendor.name}] save failed (try {attempt}): {ex}", flush=True)
 
-    def get_bundle(self, osm_id: str, course: dict, diag: dict = None):
-        """The course's bundle, or None if they don't have it (or we can't buy it right now)."""
+    def get_bundle(self, osm_id: str, course: dict, diag: dict = None, min_greens: int = 0):
+        """The course's bundle, or None if they don't have it (or we can't buy it right now).
+
+        A course with fewer than `min_greens` greens isn't bought or returned.
+        """
         note = diag if diag is not None else {}
         try:
             saved = self._store.get(osm_id) or {}
@@ -378,6 +397,9 @@ class PaidCourses:
         if saved.get("vendor") != self.vendor.name:
             saved = {}
         if saved.get("bundle"):
+            if known_greens(saved["bundle"]) < min_greens:
+                note["paid"] = "too_few"
+                return None
             note["paid"] = "saved"
             return saved["bundle"]
 
@@ -398,6 +420,10 @@ class PaidCourses:
             pick = pick_course(course.get("tags", {}).get("name") or "", listings)
             if pick is None:
                 note["paid"] = "miss"
+                self._save(osm_id)
+                return None
+            if pick["greens"] < min_greens:
+                note["paid"] = "too_few"
                 self._save(osm_id)
                 return None
             cid = pick["id"]

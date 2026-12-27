@@ -4,6 +4,7 @@ import json
 import os
 import tempfile
 import threading
+import time
 import unittest
 from http.server import ThreadingHTTPServer
 from unittest import mock
@@ -385,6 +386,52 @@ class CourseServerTests(unittest.TestCase):
         svc, calls, patched = self._paid_service(store)
         status, again, diag, _ = self._load(svc, patched)
         self.assertEqual((status, again, diag["paid"], calls), (200, course, "saved", []))
+
+    @staticmethod
+    def _osm_holes(count):
+        """OSM hole lines numbered from 1, inside PAID_OSM's outline."""
+        return [{"type": "way", "id": n, "tags": {"golf": "hole", "ref": str(n), "par": "4"},
+                 "geometry": [{"lat": 10.0005 + n * 0.001, "lon": 20.005}, {"lat": 10.0005 + n * 0.001, "lon": 20.008}]}
+                for n in range(1, count + 1)]
+
+    def _load_partial(self, store, count, **kw):
+        svc, calls, patched = self._paid_service(store, **kw)
+        svc._fetch_osm_course = lambda *a, **k: (dict(self.PAID_OSM), self._osm_holes(count))
+        status, course, diag, _ = self._load(svc, patched)
+        self.assertEqual(status, 200)
+        return svc, course, diag, calls
+
+    def test_partly_mapped_course_is_replaced_whole_by_the_paid_one(self):
+        store = self._store()
+        _, course, diag, calls = self._load_partial(store, 4)
+        self.assertEqual((len(course["holes"]), course["src"], diag["hole_src"], diag["paid"]), (18, "golfdata.io", "golfdata", "bought"))
+        self.assertEqual(calls, ["/clubs", "/courses/full/greens", "/courses/full"])
+        _, again, diag, calls = self._load_partial(store, 4)
+        self.assertEqual((again, diag["paid"], calls), (course, "saved", []))
+        # Once OpenStreetMap has most of the holes, its own version is used again.
+        _, course, diag, _ = self._load_partial(store, 9)
+        self.assertEqual((len(course["holes"]), diag["hole_src"], "paid" in diag), (9, "numbered", False))
+
+    def test_partly_mapped_course_is_kept_when_replacing_it_is_not_worth_it(self):
+        nine = [self._gd_club(greens=9)]
+        nine[0]["club"]["courses"][0]["holes_count"] = 9
+        for label, count, clubs, spent in (("7 of 9", 7, nine, ["/clubs"]), ("unlisted", 4, [self._gd_club(name="Other", km=3.0)], ["/clubs"]),
+                                           ("nine-hole course", 9, None, [])):
+            _, course, diag, calls = self._load_partial(self._store(label), count, clubs=clubs)
+            self.assertEqual((label, len(course["holes"]), diag["hole_src"], calls), (label, count, "numbered", spent))
+
+    def test_single_hole_drawn_as_a_course_is_never_looked_up(self):
+        from server.paid_courses import may_be_partial
+
+        tiny = {"bounds": {"minlat": 10.0, "minlon": 20.0, "maxlat": 10.003, "maxlon": 20.002}}
+        self.assertEqual([may_be_partial(c, n) for c, n in ((tiny, 1), (self.PAID_OSM, 1), (self.PAID_OSM, 9))], [False, True, False])
+
+    def test_partly_mapped_course_is_checked_again_soon_after_a_failure(self):
+        for fail, soon in ((("/clubs",), True), ((), False)):
+            svc, course, _, _ = self._load_partial(self._store(str(soon)), 4, fail=fail)
+            self.assertEqual(len(course["holes"]), 4 if soon else 18)
+            left = svc.course_ttl_s - (time.time() - os.stat(svc._course_cache_path("way/1")).st_mtime)
+            self.assertEqual(left < 3700, soon)
 
     def test_paid_misses_cost_little_and_are_remembered(self):
         cases = {

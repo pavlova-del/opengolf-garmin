@@ -293,13 +293,16 @@ class CourseService:
         except OSError:
             return None
 
-    def _write_disk_cache(self, osm_id: str, bundle: dict):
+    def _write_disk_cache(self, osm_id: str, bundle: dict, ttl_s: int = None):
         path = self._course_cache_path(osm_id)
         os.makedirs(self.cache_dir, exist_ok=True)
         fd, tmp = tempfile.mkstemp(dir=self.cache_dir, prefix=".tmp_", suffix=".json")
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as fh:
                 json.dump(bundle, fh, separators=(",", ":"))
+            if ttl_s is not None:
+                aged = time.time() - max(0, self.course_ttl_s - ttl_s)
+                os.utime(tmp, (aged, aged))
             os.replace(tmp, path)
         except Exception:
             try:
@@ -594,8 +597,11 @@ class CourseService:
                 diag["cache"] = "miss"
             course, feats = self._fetch_osm_course(m.group(1), m.group(2), diag=diag)
             t_b0 = time.monotonic()
+            ttl_s = None
             try:
                 bundle = self.build_bundle(osm_id, course, feats, diag=diag)
+                full, ttl_s = self._replace_partial(osm_id, course, bundle, diag)
+                bundle = full or bundle
             except LookupError:
                 # Paid data first: its holes are numbered, which the AI extractor's aren't.
                 bundle = self.paid.get_bundle(osm_id, course, diag=diag) if self.paid else None
@@ -606,8 +612,23 @@ class CourseService:
             if diag is not None:
                 diag["build_ms"] = int((time.monotonic() - t_b0) * 1000)
                 self._apply_bundle_diag(bundle, diag)
-            self._write_disk_cache(osm_id, bundle)
+            self._write_disk_cache(osm_id, bundle, ttl_s)
             return bundle
+
+    def _replace_partial(self, osm_id: str, course: dict, bundle: dict, diag: dict = None) -> tuple:
+        """(paid course or None, cache seconds or None) when OSM has only a few of a course's holes.
+
+        The paid course is used whole: its holes are never mixed with OSM's, whose licence
+        (ODbL) would then cover the mixture.
+        """
+        n = len(bundle["course"]["holes"])
+        if not self.paid or not paid_courses.may_be_partial(course, n):
+            return None, None
+        note = diag if diag is not None else {}
+        full = self.paid.get_bundle(osm_id, course, diag=note, min_greens=paid_courses.WORTH_IT * n)
+        # If it couldn't be checked just now, try again in an hour instead of in a week.
+        retry = full is None and note.get("paid") in ("store_down", "limit", "error")
+        return full, 3600 if retry else None
 
     @staticmethod
     def _supports_ai_imagery(bounds: dict) -> bool:
