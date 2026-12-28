@@ -53,7 +53,7 @@ from server.stats_store import (  # noqa: E402
     record_event_into,
 )
 
-SERVICE_VERSION = "3.2.0"
+SERVICE_VERSION = "3.2.1"
 OSM_ID_RE = re.compile(r"^(way|relation)/(\d{1,12})$")
 NOMINATIM_URL = "https://nominatim.openstreetmap.org/search"
 OVERPASS_MIRRORS = [
