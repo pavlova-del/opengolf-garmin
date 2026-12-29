@@ -271,6 +271,18 @@ class CourseServerTests(unittest.TestCase):
         # OpenGolf's own request totals are untouched.
         self.assertEqual((total["daily"], total["clients"]), ({}, {}))
 
+    def test_each_app_counts_its_own_watches(self):
+        stats = StatsCollector()
+        for app, uid in (("drp", "a" * 16), ("og", "a" * 16), ("og", "b" * 16)):
+            diag = {}
+            q = {"app": [app], "id": [uid], "v": ["3.1.1"], "m": ["006-B3992-00"]}
+            status, payload, _ = dispatch(self.service, self.limiter, "/v1/ping", q, "127.0.0.1", diag=diag)
+            self.assertEqual(status, 200)
+            stats.record("/v1/ping", status, 1, "garmin", diag, payload)
+        users = stats.snapshot()["users"]
+        self.assertEqual({k: (u["name"], u["total"]) for k, u in users.items()},
+                         {"drp": ("Driving Range Pro", 1), "og": ("OpenGolf", 2)})
+
     def test_ping_rejects_junk_and_never_shows_ids(self):
         good = {"app": ["drp"], "id": ["0123456789abcdef"], "v": ["1.0.0"], "m": ["006-B3992-00"]}
         for key, bad in (("app", "other"), ("id", ""), ("id", "bob@example.com"), ("id", "A" * 16), ("id", "a" * 16 + "\n")):

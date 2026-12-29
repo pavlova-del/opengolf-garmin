@@ -66,10 +66,10 @@ docker run -p 8080:8080 -v opengolf-cache:/data/cache opengolf-api
 ## Connect IQ Store Publishing Checklist
 
 1. **Upload package**: Submit `app/bin/OpenGolf.iq` in the [Garmin Connect IQ Developer Dashboard](https://apps.garmin.com/developer/dashboard).
-2. **Version**: Match the store listing version with `APP_VERSION` in `app/source/GolfApp.mc` (`3.0.0`).
+2. **Version**: Match the store listing version with `APP_VERSION` in `app/source/GolfApp.mc` (`3.1.1`).
 3. **Default Map Server URL (optional)**: If you host a public instance of `server/app.py`, set `<property id="apiBaseUrl" type="string">https://your-domain.example</property>` in `app/resources/settings/properties.xml` before exporting `.iq` so all public users get full hole maps automatically.
 4. **Store Listing & Attribution**: Include `Map data © OpenStreetMap contributors (ODbL)` in the Connect IQ Store description (also shown in the watch's **About** screen).
-5. **Privacy Note**: OpenGolf sends your GPS coordinates or typed search text only when you explicitly request nearby/searched courses, directly to OpenStreetMap (or your configured Course Map Server). No user accounts or personal data are collected.
+5. **Privacy Note**: OpenGolf sends your GPS coordinates or typed search text only when you explicitly request nearby/searched courses, directly to OpenStreetMap (or your configured Course Map Server). Once a day, when the app is open and the phone is connected, it also sends a random ID made up by the app, the app version and the watch model, so the map server can count users. Only totals are published, and **Anonymous User Count** in the settings turns it off. It never sends your name, your watch's own ID, scores or GPS track, and there are no user accounts.
 
 ## Data License
 

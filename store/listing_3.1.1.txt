@@ -1,0 +1,9 @@
+Text for the Connect IQ store listing, version 3.1.1
+
+--- Add to the description ---
+
+Privacy: OpenGolf sends your location only when you search for courses nearby. Once a day, when the app is open and your phone is connected, it also sends a random ID, the app version and your watch model so we can count how many people use OpenGolf. The ID isn't your name or your watch's own ID. It never sends your name, scores or GPS track. Turn the count off any time with "Anonymous User Count" in the app's settings.
+
+--- What's new in 3.1.1 ---
+
+- Added an anonymous daily user count, with an off switch in settings (see Privacy).

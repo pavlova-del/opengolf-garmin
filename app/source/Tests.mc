@@ -363,3 +363,57 @@ function testLastShotDistanceAndTapProjection(logger as Logger) as Boolean {
 
     return shotOk && clearedOnHole && tapOk;
 }
+
+(:test)
+function testUsageCountOncePerDay(logger as Logger) as Boolean {
+    var savedId = Storage.getValue(UsageCount.ID_KEY);
+    var savedDay = Storage.getValue(UsageCount.DAY_KEY);
+    Storage.deleteValue(UsageCount.ID_KEY);
+    Storage.deleteValue(UsageCount.DAY_KEY);
+    UsageCount._lastTryMs = null;
+
+    // 16 hex characters, kept once made, and a fresh one differs.
+    var id = UsageCount.userId();
+    var chars = id.toCharArray();
+    var good = chars.size() == 16;
+    for (var i = 0; i < chars.size(); i++) {
+        good = good && "0123456789abcdef".find(chars[i].toString()) != null;
+    }
+    good = good && UsageCount.userId().equals(id);
+    Storage.deleteValue(UsageCount.ID_KEY);
+    good = good && !UsageCount.userId().equals(id);
+
+    // Only when switched on, with a phone, and not yet counted today.
+    var due = UsageCount.isDue(true, true, 100, 5000) && !UsageCount.isDue(false, true, 100, 5000)
+        && !UsageCount.isDue(true, false, 100, 5000);
+    // A failed try waits a minute, then goes again.
+    UsageCount._lastTryMs = 5000;
+    var retry = !UsageCount.isDue(true, true, 100, 64999) && UsageCount.isDue(true, true, 100, 65000);
+    // Only a 200 from the server counts as sent.
+    var ping = new $.UsagePing(100);
+    ping.onReply(503, null);
+    ping.onReply(-104, null);
+    retry = retry && UsageCount.isDue(true, true, 100, 65000);
+    ping.onReply(200, null);
+    var daily = !UsageCount.isDue(true, true, 100, 65000) && UsageCount.isDue(true, true, 101, 65000);
+
+    // These four values and nothing else, and this test build itself sends nothing.
+    var p = UsageCount.params();
+    var fields = p.size() == 4 && p.hasKey("app") && p.hasKey("id") && p.hasKey("v") && p.hasKey("m");
+    var quiet = !$.COUNT_USERS;
+
+    UsageCount._lastTryMs = null;
+    restoreStorage(UsageCount.ID_KEY, savedId);
+    restoreStorage(UsageCount.DAY_KEY, savedDay);
+    logger.debug("" + [good, due, retry, daily, fields, quiet]);
+    return good && due && retry && daily && fields && quiet;
+}
+
+(:debug)
+function restoreStorage(key as String, value as Storage.ValueType?) as Void {
+    if (value == null) {
+        Storage.deleteValue(key);
+    } else {
+        Storage.setValue(key, value);
+    }
+}

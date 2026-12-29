@@ -17,6 +17,7 @@ class DistanceView extends WatchUi.View {
 
     public function onShow() as Void {
         mainScreenShown = true;
+        UsageCount.check();
     }
 
     public function onHide() as Void {

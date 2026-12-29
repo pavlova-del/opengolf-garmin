@@ -11,6 +11,10 @@
         <settingConfig type="alphaNumeric" maxLength="80"/>
     </setting>
 
+    <setting propertyKey="@Properties.usageCount" title="@Strings.UsageCountTitle" prompt="@Strings.UsageCountPrompt">
+        <settingConfig type="boolean"/>
+    </setting>
+
     <setting propertyKey="@Properties.apiBaseUrl" title="@Strings.ApiUrlTitle" prompt="@Strings.ApiUrlPrompt">
         <settingConfig type="alphaNumeric" maxLength="160"/>
     </setting>

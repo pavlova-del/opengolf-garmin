@@ -9,6 +9,8 @@
         <string id="UnitsYards">Yards</string>
         <string id="CourseQueryTitle">Course Search</string>
         <string id="CourseQueryPrompt">Enter any golf course name (e.g. Pebble Beach), save, then choose "Search Settings" on the watch</string>
+        <string id="UsageCountTitle">Anonymous User Count</string>
+        <string id="UsageCountPrompt">Once a day, sends a random ID, the app version and your watch model so the developer can count users. No name, location or scores.</string>
         <string id="ApiUrlTitle">Course Map Server URL (Optional)</string>
         <string id="ApiUrlPrompt">URL of an OpenGolf Course API server for full hole maps. Leave blank to use OpenStreetMap directly.</string>
 

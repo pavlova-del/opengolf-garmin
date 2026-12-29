@@ -2,4 +2,5 @@
     <property id="units" type="number">0</property>
     <property id="courseQuery" type="string"></property>
     <property id="apiBaseUrl" type="string">https://opengolf-api.onrender.com</property>
+    <property id="usageCount" type="boolean">true</property>
 </properties>

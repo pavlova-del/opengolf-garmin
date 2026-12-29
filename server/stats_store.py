@@ -17,7 +17,7 @@ MAX_PERSISTED_ISSUES = 50
 MAX_DAILY_DAYS = 90
 MAX_USERS_PER_APP = 20000
 USER_DAYS_KEPT = 30
-USER_APPS = {"drp": "Driving Range Pro"}
+USER_APPS = {"drp": "Driving Range Pro", "og": "OpenGolf"}
 
 _USER_ID_RE = re.compile(r"[0-9a-f]{16}")
 _VERSION_RE = re.compile(r"\d{1,3}(\.\d{1,3}){1,3}")

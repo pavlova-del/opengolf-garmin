@@ -10,6 +10,10 @@ class WelcomeView extends WatchUi.View {
         View.initialize();
     }
 
+    public function onShow() as Void {
+        UsageCount.check();
+    }
+
     public function onUpdate(dc as Dc) as Void {
         var w = dc.getWidth();
         var h = dc.getHeight();
