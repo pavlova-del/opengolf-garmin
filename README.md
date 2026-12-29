@@ -10,7 +10,7 @@ OpenGolf is a lightweight, open-data golf GPS rangefinder, hole map viewer, stro
   - **Zero-Config Direct OSM Mode**: Works out of the box with no server required — fetches compact (~10 KB) OpenStreetMap hole & green data for Front / Middle / Back distances, par, tee-strip auto-advance, and a GPS schematic view.
   - **Optional Course Map Server Mode**: Point the *Course Map Server URL* setting at an OpenGolf API server (`server/app.py`) to download full color-coded vector hole maps (rough, fairways, bunkers, water hazards, tees, greens, interactive target marker, and automatic approach close-ups).
   - **Offline Course Cache**: Stores up to 5 courses (and their per-hole maps) in watch flash storage so rounds work 100% offline with zero phone dependency on the course.
-- **Responsive Multi-Device UI**: Scales across 34 modern round Garmin watch models (218×218 to 454×454) — Forerunner 165/255/265/570/955/965/970, Fenix 7/8, Epix 2/Pro, Venu 3/3s, Vivoactive 5/6, and Approach S50/S70.
+- **Responsive Multi-Device UI**: Scales across 36 modern round Garmin watch models (218×218 to 454×454) — Forerunner 165/255/265/570/955/965/970, Fenix 7/8, Epix 2/Pro, Venu 3/3s, Vivoactive 5/6, and Approach S50/S70/S72.
 - **Metres & Yards**: Automatically matches your watch's distance unit setting, or override to Metres / Yards in Connect IQ settings.
 - **Smart On-Course Workflow**:
   - Front / Middle / Back green distances with GPS accuracy indicator.
@@ -42,7 +42,7 @@ SDK=$(cat ~/Library/Application\ Support/Garmin/ConnectIQ/current-sdk.cfg)
   -y ~/.garmin/developer_key.der -l 3 -w --unit-test
 "$SDK/bin/monkeydo" app/bin/OpenGolfTest.prg fr255 -t
 
-# Export release .iq package for the Connect IQ Store (all 34 watches)
+# Export release .iq package for the Connect IQ Store (all 36 watches)
 "$SDK/bin/monkeyc" -f app/monkey.jungle -e -r -o app/bin/OpenGolf.iq \
   -y ~/.garmin/developer_key.der -l 3 -w
 ```

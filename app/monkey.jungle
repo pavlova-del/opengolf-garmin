@@ -10,6 +10,7 @@ approachs50.resourcePath = $(approachs50.resourcePath);resources-icon-56
 vivoactive5.resourcePath = $(vivoactive5.resourcePath);resources-icon-56
 
 approachs7042mm.resourcePath = $(approachs7042mm.resourcePath);resources-icon-60
+approachs7243mm.resourcePath = $(approachs7243mm.resourcePath);resources-icon-60
 epix2.resourcePath = $(epix2.resourcePath);resources-icon-60
 epix2pro42mm.resourcePath = $(epix2pro42mm.resourcePath);resources-icon-60
 epix2pro47mm.resourcePath = $(epix2pro47mm.resourcePath);resources-icon-60
@@ -18,6 +19,7 @@ fenix843mm.resourcePath = $(fenix843mm.resourcePath);resources-icon-60
 fr265.resourcePath = $(fr265.resourcePath);resources-icon-60
 fr265s.resourcePath = $(fr265s.resourcePath);resources-icon-60
 
+approachs7247mm.resourcePath = $(approachs7247mm.resourcePath);resources-icon-65
 fenix847mm.resourcePath = $(fenix847mm.resourcePath);resources-icon-65
 fr57047mm.resourcePath = $(fr57047mm.resourcePath);resources-icon-65
 fr965.resourcePath = $(fr965.resourcePath);resources-icon-65
