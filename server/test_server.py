@@ -760,6 +760,45 @@ class CourseServerTests(unittest.TestCase):
             httpd.server_close()
 
 
+class TestLookupBackup(unittest.TestCase):
+    """Nominatim sometimes answers 200 with a web page, and Overpass can be down at the same time."""
+
+    def reply(self, status, data):
+        r = mock.Mock(status_code=status)
+        r.json = mock.Mock(side_effect=data) if isinstance(data, Exception) else mock.Mock(return_value=data)
+        return r
+
+    def fetch(self, full):
+        nodes = [{"type": "node", "id": i, "lat": a, "lon": b}
+                 for i, (a, b) in enumerate([(-38.0, 146.0), (-38.0, 146.01), (-37.99, 146.01), (-37.99, 146.0)], 1)]
+        way = {"type": "way", "id": 5, "nodes": [1, 2, 3, 4, 1], "tags": {"leisure": "golf_course", "name": "Sample"}}
+        hole = {"type": "way", "id": 6, "nodes": [1, 3], "tags": {"golf": "hole", "ref": "1"}}
+
+        def get(url, **_):
+            if "nominatim" in url:
+                return self.reply(200, requests.exceptions.JSONDecodeError("Expecting value", "\n<html>", 1))
+            if url.endswith("/way/5/full.json"):
+                return self.reply(full, {"elements": nodes + [way]})
+            return self.reply(200, {"elements": nodes + [way, hole]})
+
+        diag = {}
+        svc = CourseService(cache_dir=tempfile.mkdtemp(), ai_url="")
+        with mock.patch("requests.get", side_effect=get), \
+                mock.patch("server.app.overpass_fast", side_effect=RuntimeError("All Overpass mirrors failed")):
+            return svc._fetch_osm_course("way", "5", diag=diag), diag
+
+    def test_course_is_found_through_the_main_api(self):
+        (course, feats), diag = self.fetch(200)
+        self.assertEqual((course["tags"]["name"], diag["lookup_src"]), ("Sample", "osm_api"))
+        self.assertEqual(course["bounds"], {"minlat": -38.0, "minlon": 146.0, "maxlat": -37.99, "maxlon": 146.01})
+        self.assertEqual(course["boundary"]["coordinates"][0][0][1], [146.01, -38.0])    # lon first
+        self.assertEqual([f["id"] for f in feats], [6])
+
+    def test_overpass_is_still_the_last_resort(self):
+        with self.assertRaises(RuntimeError):
+            self.fetch(404)
+
+
 class TestDrawnShapes(unittest.TestCase):
     """Holes that are only a line on OpenStreetMap get shapes drawn from satellite photos."""
 

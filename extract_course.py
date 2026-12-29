@@ -59,7 +59,21 @@ def osm_api(bbox, timeout_s=20):
     s, w, n, e = bbox
     r = requests.get(OSM_API, params={"bbox": f"{w},{s},{e},{n}"}, headers=HEADERS, timeout=timeout_s)
     r.raise_for_status()
-    els = r.json()["elements"]
+    return with_geometry(r.json()["elements"])
+
+
+def osm_api_object(osm_type, osm_num, timeout_s=10):
+    """One way or relation from the OSM main API, reshaped the same way, or None if it's gone."""
+    r = requests.get(OSM_API.replace("/map.json", f"/{osm_type}/{osm_num}/full.json"),
+                     headers=HEADERS, timeout=timeout_s)
+    if r.status_code in (404, 410):
+        return None
+    r.raise_for_status()
+    return next((x for x in with_geometry(r.json()["elements"])
+                 if x["type"] == osm_type and x["id"] == int(osm_num)), None)
+
+
+def with_geometry(els):
     nodes = {x["id"]: {"lat": x["lat"], "lon": x["lon"]} for x in els if x["type"] == "node"}
 
     def geom(way):

@@ -53,7 +53,7 @@ from server.stats_store import (  # noqa: E402
     record_event_into,
 )
 
-SERVICE_VERSION = "3.2.3"
+SERVICE_VERSION = "3.2.4"
 OSM_ID_RE = re.compile(r"^(way|relation)/(\d{1,12})$")
 NOMINATIM_URL = "https://nominatim.openstreetmap.org/search"
 OVERPASS_MIRRORS = [
@@ -717,6 +717,21 @@ class CourseService:
                     diag["lookup_src"] = "nominatim"
         except (requests.RequestException, ValueError):
             pass
+
+        if course is None:
+            # 1b. The OSM main API is run separately, so it often still answers when Nominatim doesn't.
+            try:
+                found = extract_course.osm_api_object(osm_type, osm_num)
+                if found is not None:
+                    rings = [[[lo, la] for la, lo in r] for r in extract_course.rings_ll(found)]
+                    course = {k: found[k] for k in ("type", "id", "tags", "bounds")}
+                    closed = [r for r in rings if len(r) >= 4 and r[0] == r[-1]]
+                    if rings and len(closed) == len(rings):
+                        course["boundary"] = {"type": "MultiPolygon", "coordinates": [[r] for r in rings]}
+                    if diag is not None:
+                        diag["lookup_src"] = "osm_api"
+            except (requests.RequestException, ValueError, KeyError):
+                pass
 
         if course is None:
             els = overpass_fast(f"[out:json][timeout:10];{osm_type}({osm_num});out tags bb;", timeout_s=10)
