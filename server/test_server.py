@@ -11,6 +11,7 @@ from unittest import mock
 
 import requests
 
+from server import drawn
 from server.app import (
     CourseService,
     RateLimiter,
@@ -757,6 +758,77 @@ class CourseServerTests(unittest.TestCase):
         finally:
             httpd.shutdown()
             httpd.server_close()
+
+
+class TestDrawnShapes(unittest.TestCase):
+    """Holes that are only a line on OpenStreetMap get shapes drawn from satellite photos."""
+
+    LINE = [(-38.0, 146.0), (-37.998, 146.0), (-37.9965, 146.0005)]    # about 390 m, tee first
+
+    @staticmethod
+    def way(i, tags, ring):
+        geometry = [{"lat": a, "lon": b} for a, b in ring]
+        lats, lons = [a for a, _ in ring], [b for _, b in ring]
+        return {"type": "way", "id": i, "tags": tags, "geometry": geometry,
+                "bounds": {"minlat": min(lats), "maxlat": max(lats), "minlon": min(lons), "maxlon": max(lons)}}
+
+    @staticmethod
+    def square(at, half=0.0001):
+        a, b = at
+        return [(a - half, b - half), (a - half, b + half), (a + half, b + half), (a + half, b - half), (a - half, b - half)]
+
+    def hole(self, line=None, ref="6"):
+        return self.way(1, {"golf": "hole", "ref": ref, "par": "4"}, line or self.LINE)
+
+    def add(self, feats, holes=None):
+        shapes = {"n": 6, "green": self.square(self.LINE[-1])[:4], "tee": self.square(self.LINE[0], 0.00004)[:4],
+                  "fairway": [(-37.999, 145.9999), (-37.999, 146.0001), (-37.9967, 146.0005), (-37.9967, 146.0003)]}
+        with mock.patch("server.drawn._load", return_value={"src": "photos", "holes": holes or [shapes]}):
+            return drawn.add_missing("way/1", feats)
+
+    def kinds(self, feats):
+        return sorted(f["tags"]["golf"] for f in feats if "estimated" in f["tags"])
+
+    def test_line_only_hole_gets_a_map_but_no_front_or_back(self):
+        feats, credit = self.add([self.hole()])
+        self.assertEqual((self.kinds(feats), credit), (["fairway", "green", "tee"], "photos"))
+        course = {"tags": {"name": "Sample"}, "bounds": {"minlat": -38.001, "maxlat": -37.995, "minlon": 145.998, "maxlon": 146.002}}
+        before = CourseService.build_bundle("way/1", course, [self.hole()])
+        diag = {}
+        after = CourseService.build_bundle("way/1", course, feats, diag=diag)
+        self.assertEqual((list(before["maps"]), list(after["maps"])), ([], ["6"]))
+        a, b = before["course"]["holes"][0], after["course"]["holes"][0]
+        self.assertNotIn("f", b)
+        self.assertEqual((a["par"], a["len"], a["tee"]), (b["par"], b["len"], b["tee"]))
+        self.assertTrue(all(abs(x - y) <= 2 for x, y in zip(a["m"], b["m"])))
+        self.assertIn("h=1,g=0,t=0,f=0", diag["tag_summary"])    # still what OpenStreetMap has
+
+    def test_anything_mapped_on_openstreetmap_wins(self):
+        green = self.way(2, {"golf": "green"}, self.square(self.LINE[-1], 0.00012))
+        fairway = self.way(3, {"golf": "fairway"}, [(-37.9992, 145.9998), (-37.9992, 146.0002), (-37.9966, 146.0007), (-37.9966, 146.0002)])
+        self.assertEqual(self.kinds(self.add([self.hole(), green])[0]), ["fairway", "tee"])
+        self.assertEqual(self.kinds(self.add([self.hole(), green, fairway])[0]), ["tee"])
+        tee = self.way(4, {"golf": "tee"}, self.square(self.LINE[0], 0.00005))
+        feats = [self.hole(), green, fairway, tee]
+        self.assertEqual(self.add(feats), (feats, None))
+
+    def test_nothing_is_drawn_for_a_line_that_moved_or_went_away(self):
+        moved = [(a + 0.001, b) for a, b in self.LINE]
+        self.assertNotIn("green", self.kinds(self.add([self.hole(moved)])[0]))
+        self.assertNotIn("green", self.kinds(self.add([self.hole(self.LINE[::-1])])[0]))
+        self.assertEqual(self.add([self.hole(ref="7")])[1], None)
+        self.assertEqual(drawn.add_missing("way/2", [self.hole()]), ([self.hole()], None))
+
+    def test_every_file_in_the_folder_is_usable(self):
+        for name in os.listdir(drawn.FOLDER):
+            with open(os.path.join(drawn.FOLDER, name), encoding="utf-8") as f:
+                d = json.load(f)
+            self.assertEqual(d["id"].replace("/", "_") + ".json", name)
+            self.assertTrue(d["src"])
+            self.assertEqual(len({h["n"] for h in d["holes"]}), len(d["holes"]))
+            for h in d["holes"]:
+                self.assertTrue(set(h) <= {"n", "green", "tee", "fairway"})
+                self.assertTrue(all(len(r) >= 4 for k, r in h.items() if k != "n"))
 
 
 if __name__ == "__main__":

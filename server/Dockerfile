@@ -9,6 +9,8 @@ COPY server/__init__.py ./server/__init__.py
 COPY server/stats_store.py ./server/stats_store.py
 COPY server/paid_courses.py ./server/paid_courses.py
 COPY server/garmin_models.py ./server/garmin_models.py
+COPY server/drawn.py ./server/drawn.py
+COPY server/drawn ./server/drawn
 COPY server/app.py ./server/app.py
 
 RUN mkdir -p /tmp/opengolf-cache

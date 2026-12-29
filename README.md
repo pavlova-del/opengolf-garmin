@@ -74,3 +74,5 @@ docker run -p 8080:8080 -v opengolf-cache:/data/cache opengolf-api
 ## Data License
 
 Golf course geometry and map data © [OpenStreetMap](https://www.openstreetmap.org/copyright) contributors, available under the Open Database License (ODbL).
+
+Some holes that OpenStreetMap has only as a line get a map drawn from free satellite photos (`server/drawn/`): the fairway is approximate, the green is a standard circle with a middle distance only, and bunkers are missing. Anything mapped on OpenStreetMap replaces these shapes. They are released under the ODbL and contain modified Copernicus Sentinel data and Vicmap tree cover © State of Victoria (CC BY 4.0).

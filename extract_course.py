@@ -773,7 +773,7 @@ def build(course, feats):
     ll6 = lambda p: [round(v * 1e6) for v in P.inv(*p)]
 
     bpolys = _boundary_polygons(course, P)
-    counts = Counter(f["tags"].get("golf") or "water(natural)" for f in feats)
+    counts = Counter(f["tags"].get("golf") or "water(natural)" for f in feats if "estimated" not in f["tags"])
 
     def polys(kind):
         out = []
@@ -781,7 +781,8 @@ def build(course, feats):
             rings = [xy(r) for r in rings_ll(f) if len(r) >= 3]
             if rings:
                 biggest = max(rings, key=lambda r: abs(signed_area(r)))
-                out.append({"id": f["id"], "ref": f["tags"].get("ref", ""), "rings": rings, "mid": centroid(biggest)})
+                out.append({"id": f["id"], "ref": f["tags"].get("ref", ""), "rings": rings, "mid": centroid(biggest),
+                            "estimated": "estimated" in f["tags"]})
         return out
 
     greens, tees = polys("green"), polys("tee")
@@ -828,7 +829,8 @@ def build(course, feats):
             approach = next((p for p in reversed(line[:-1])
                              if dist(p, end) >= APPROACH_MIN_M
                              and not any(inside(p, r) for r in g["rings"])), line[0])
-            f_pt, b_pt = front_back(approach, g["mid"], g["rings"])
+            # An estimated green is only a circle, so its edges mean nothing.
+            f_pt, b_pt = (None, None) if g["estimated"] else front_back(approach, g["mid"], g["rings"])
             rec["m"] = ll6(g["mid"])
             if f_pt:
                 rec["f"], rec["b"] = ll6(f_pt), ll6(b_pt)

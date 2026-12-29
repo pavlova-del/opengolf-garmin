@@ -42,7 +42,7 @@ if ROOT_DIR not in sys.path:
     sys.path.insert(0, ROOT_DIR)
 
 import extract_course  # noqa: E402
-from server import paid_courses  # noqa: E402
+from server import drawn, paid_courses  # noqa: E402
 from server.garmin_models import MODEL_NAMES  # noqa: E402
 from server.stats_store import (  # noqa: E402
     empty_raw_stats,
@@ -53,7 +53,7 @@ from server.stats_store import (  # noqa: E402
     record_event_into,
 )
 
-SERVICE_VERSION = "3.2.2"
+SERVICE_VERSION = "3.2.3"
 OSM_ID_RE = re.compile(r"^(way|relation)/(\d{1,12})$")
 NOMINATIM_URL = "https://nominatim.openstreetmap.org/search"
 OVERPASS_MIRRORS = [
@@ -599,7 +599,10 @@ class CourseService:
             t_b0 = time.monotonic()
             ttl_s = None
             try:
+                feats, credit = drawn.add_missing(osm_id, feats)
                 bundle = self.build_bundle(osm_id, course, feats, diag=diag)
+                if credit:
+                    bundle["course"]["src"] += "; " + credit
                 full, ttl_s = self._replace_partial(osm_id, course, bundle, diag)
                 bundle = full or bundle
             except LookupError:
