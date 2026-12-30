@@ -532,7 +532,8 @@ def ring_dist(ring, samples, rbox=None, limit=math.inf):
 
 def hole_maps(played, kinds, ll6):
     """One clean diagram per hole. `played` is [(rec, line, green)] with lines
-    tee -> green; `kinds` maps FAIRWAY/WATER/BUNKER/TEE to lists of rings.
+    tee -> green; `kinds` maps FAIRWAY/WATER/BUNKER/TEE to lists of rings, and
+    "drawn" to [(hole number, fairway ring)].
 
     Local frame: metres, origin at the tee, +y towards the green middle, +x to
     the right. Shapes are pre-projected to screen pixels; the watch gets the
@@ -595,6 +596,9 @@ def hole_maps(played, kinds, ll6):
         return best_i if best_d <= limit else None
 
     assigned = defaultdict(list)
+    for n, ring in kinds.get("drawn", ()):
+        for i in (i for i, h in enumerate(info) if h["rec"]["n"] == n):
+            assigned[i].append((FAIRWAY, ring))
     for ring in kinds[FAIRWAY]:
         rbox = bbox_of(ring)
         i = owner(ring, rbox, "sbox", lambda r, rb, h, lim: ring_dist(r, h["samples"], rb, lim), FAIRWAY_NEAR_M)
@@ -803,7 +807,11 @@ def build(course, feats):
     water = [xy(r) for f in feats
              if f["tags"].get("golf") in ("water_hazard", "lateral_water_hazard") or "golf" not in f["tags"]
              for r in rings_ll(f) if len(r) >= 3]
-    kinds = {FAIRWAY: [r for f in polys("fairway") for r in f["rings"]], WATER: water,
+    fairways = polys("fairway")
+    # A drawn fairway says whose it is; a mapped one goes to the nearest hole line.
+    drawn_fairways = [(int(f["ref"]), r) for f in fairways if f["estimated"] and f["ref"] for r in f["rings"]]
+    kinds = {FAIRWAY: [r for f in fairways if not (f["estimated"] and f["ref"]) for r in f["rings"]], WATER: water,
+             "drawn": drawn_fairways,
              BUNKER: [r for f in polys("bunker") for r in f["rings"]], TEE: [r for f in tees for r in f["rings"]]}
     played = []
 

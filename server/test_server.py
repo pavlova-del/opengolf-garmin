@@ -842,6 +842,16 @@ class TestDrawnShapes(unittest.TestCase):
         self.assertTrue(all(abs(x - y) <= 2 for x, y in zip(a["m"], b["m"])))
         self.assertIn("h=1,g=0,t=0,f=0", diag["tag_summary"])    # still what OpenStreetMap has
 
+    def test_drawn_fairway_goes_to_its_own_hole_even_far_from_the_line(self):
+        away = [(-37.999, 146.0006), (-37.999, 146.0009), (-37.9972, 146.0009), (-37.9972, 146.0006)]     # 40 m to the side
+        course = {"tags": {"name": "Sample"}, "bounds": {"minlat": -38.001, "maxlat": -37.995, "minlon": 145.998, "maxlon": 146.002}}
+        green = {"n": 6, "green": self.square(self.LINE[-1])[:4]}
+        strip, bent = [CourseService.build_bundle("way/1", course, self.add([self.hole()], [h])[0])["maps"]["6"]
+                       for h in (green, {**green, "fairway": away})]
+        self.assertNotEqual(strip, bent)
+        other = CourseService.build_bundle("way/1", course, self.add([self.hole()], [green, {"n": 7, "fairway": away}])[0])
+        self.assertEqual(other["maps"]["6"], strip)
+
     def test_anything_mapped_on_openstreetmap_wins(self):
         green = self.way(2, {"golf": "green"}, self.square(self.LINE[-1], 0.00012))
         fairway = self.way(3, {"golf": "fairway"}, [(-37.9992, 145.9998), (-37.9992, 146.0002), (-37.9966, 146.0007), (-37.9966, 146.0002)])
@@ -858,6 +868,27 @@ class TestDrawnShapes(unittest.TestCase):
         self.assertEqual(self.add([self.hole(ref="7")])[1], None)
         self.assertEqual(drawn.add_missing("way/2", [self.hole()]), ([self.hole()], None))
 
+    def test_card_par_and_ponds_fill_in_only_what_openstreetmap_lacks(self):
+        pond = self.square((-37.998, 146.0006), 0.0001)[:4]
+        d = {"src": "photos", "holes": [{"n": 6, "par": 5}], "water": [pond]}
+        no_par = self.way(1, {"golf": "hole", "ref": "6"}, self.LINE)
+        course = {"tags": {"name": "Sample"}, "bounds": {"minlat": -38.001, "maxlat": -37.995, "minlon": 145.998, "maxlon": 146.002}}
+
+        def run(feats):
+            with mock.patch("server.drawn._load", return_value=d):
+                out, credit = drawn.add_missing("way/1", feats)
+            hole = CourseService.build_bundle("way/1", course, out)["course"]["holes"][0]
+            return hole["par"], self.kinds(out), credit
+
+        self.assertEqual(run([no_par]), (5, ["water_hazard"], "photos"))
+        self.assertEqual(no_par["tags"], {"golf": "hole", "ref": "6"})       # the caller's copy is left alone
+        self.assertEqual(run([self.hole()])[0], 4)                           # OpenStreetMap's own par wins
+        for tags in ({"natural": "water"}, {"golf": "water_hazard", "natural": "water"}):
+            lake = self.way(2, tags, self.square((-37.998, 146.0007), 0.0004))
+            self.assertEqual(run([no_par, lake]), (5, [], None))
+        with mock.patch("server.drawn._load", return_value=d):
+            self.assertEqual(drawn.add_missing("way/1", [self.way(3, {"golf": "bunker"}, pond)])[1], None)
+
     def test_every_file_in_the_folder_is_usable(self):
         for name in os.listdir(drawn.FOLDER):
             with open(os.path.join(drawn.FOLDER, name), encoding="utf-8") as f:
@@ -866,8 +897,10 @@ class TestDrawnShapes(unittest.TestCase):
             self.assertTrue(d["src"])
             self.assertEqual(len({h["n"] for h in d["holes"]}), len(d["holes"]))
             for h in d["holes"]:
-                self.assertTrue(set(h) <= {"n", "green", "tee", "fairway"})
-                self.assertTrue(all(len(r) >= 4 for k, r in h.items() if k != "n"))
+                self.assertTrue(set(h) <= {"n", "par", "green", "tee", "fairway"})
+                self.assertIn(h.get("par", 4), (3, 4, 5))
+                self.assertTrue(all(len(r) >= 4 for k, r in h.items() if k not in ("n", "par")))
+            self.assertTrue(all(len(r) >= 4 for r in d.get("water", [])))
 
 
 if __name__ == "__main__":
